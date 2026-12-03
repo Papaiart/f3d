@@ -86,4 +86,12 @@ void f3__joint_solve(f3_joint *j, f3_body *a, f3_body *b);
 void f3__joint_finish(f3_joint *j);
 void f3__joint_correct(f3_joint *j, f3_body *a, f3_body *b); /* moves the bodies; their derived data is stale after */
 
+/* vehicles (f3d_vehicle.c), while the chassis is awake: sense (the wheels' rays) before the islands are built, then
+   prepare, solve with the contacts, finish */
+void f3__vehicle_sense(f3_world *world, f3_vehicle *v);
+void f3__vehicle_prepare(f3_vehicle *v, float h, const f3_world_def *d);
+void f3__vehicle_solve(f3_vehicle *v, int use_bias);
+void f3__vehicle_finish(f3_vehicle *v);
+void f3__vehicle_forget(f3_vehicle *v, const f3_body *body); /* the body is going away: no wheel stands on it */
+
 #endif

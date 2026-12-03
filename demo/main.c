@@ -6,11 +6,12 @@
  *   - spheres, boxes and capsules; a box pyramid, a tower, a ramp, steps and walls
  *   - a kinematic paddle sweeping through the middle
  *   - joints: a wrecking ball on a chain, a bridge of planks on hinges, a windmill turned by a hinge motor
+ *   - a car on four ray cast wheels, with a cabin welded on, in front of the ramp
  *   - stencil shadows from the sun, sleeping bodies shown darker, contact points and joints on request
  *
  * Controls: left mouse drag a body, right mouse + WASD/QE fly, wheel moves a held body nearer or further,
- * Space shoot a ball, 1/2/3 drop a sphere/box/capsule, 4 rain, 5 pyramid, R reset, P pause, C contacts,
- * J joints, Z sleeping tint, H shadows, F1 panel, Esc quit.
+ * arrows drive the car, B handbrake, F follow the car, Space shoot a ball, 1/2/3 drop a sphere/box/capsule,
+ * 4 rain, 5 pyramid, R reset, P pause, C contacts, J joints, Z sleeping tint, H shadows, F1 panel, Esc quit.
  */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -36,10 +37,10 @@
 /* textures                                                                                                     */
 /* ------------------------------------------------------------------------------------------------------------ */
 
-#define COLOR_COUNT 7
+#define COLOR_COUNT 8
 static const int palette[COLOR_COUNT][3] = { { 230, 90, 70 }, { 240, 180, 60 }, { 90, 190, 110 }, { 80, 150, 230 },
-                                             { 170, 110, 220 }, { 220, 220, 225 }, { 120, 120, 130 } };
-enum { GREY = 6 };
+                                             { 170, 110, 220 }, { 220, 220, 225 }, { 120, 120, 130 }, { 62, 62, 70 } };
+enum { GREY = 6, TYRE = 7 };
 
 /* 16 x 16 two-tone checker per colour: bright (awake), dark (asleep), white-hot (held) */
 static uint16_t checker_texels[COLOR_COUNT][3][16 * 16];
@@ -200,6 +201,49 @@ static const r3_mesh *mesh_for(const f3_shape *shape)
     return &s->mesh;
 }
 
+/* a wheel: a closed cylinder along X, centred on the origin (the seam reuses angle 0 exactly, so its edges match
+   for the shadow volumes) */
+static shape_mesh tyre;
+
+static void build_tyre(float radius, float width)
+{
+    const int sides = 18, ring = sides + 1;
+    shape_mesh *s = &tyre;
+    float hw = 0.5f * width;
+    s->vertices = (r3_vertex *)calloc((size_t)(4 * ring + 2), sizeof *s->vertices);
+    s->indices = (uint16_t *)malloc(sizeof(uint16_t) * 3 * (size_t)(4 * sides));
+    for (int k = 0; k < 4; k++) /* 0, 1: the tread's two edges; 2, 3: the same rings for the side walls */
+        for (int j = 0; j < ring; j++) {
+            float a = 2.0f * PI * (float)(j % sides) / (float)sides, c = cosf(a), sn = sinf(a);
+            float x = k & 1 ? hw : -hw;
+            r3_vertex *v = &s->vertices[k * ring + j];
+            v->position = r3_vec3_make(x, radius * c, radius * sn);
+            v->normal = k < 2 ? r3_vec3_make(0.0f, c, sn) : r3_vec3_make(k & 1 ? 1.0f : -1.0f, 0.0f, 0.0f);
+            v->u = k < 2 ? (float)j / (float)sides * 4.0f : 1.0f + c;
+            v->v = k < 2 ? (float)k : 1.0f + sn;
+        }
+    for (int k = 0; k < 2; k++) {
+        r3_vertex *v = &s->vertices[4 * ring + k];
+        v->position = r3_vec3_make(k ? hw : -hw, 0.0f, 0.0f);
+        v->normal = r3_vec3_make(k ? 1.0f : -1.0f, 0.0f, 0.0f);
+        v->u = v->v = 1.0f;
+    }
+    int count = 0;
+    for (int j = 0; j < sides; j++) {
+        add_triangle(s, &count, j, j + 1, ring + j + 1);
+        add_triangle(s, &count, j, ring + j + 1, ring + j);
+        add_triangle(s, &count, 4 * ring, 2 * ring + j, 2 * ring + j + 1);
+        add_triangle(s, &count, 4 * ring + 1, 3 * ring + j, 3 * ring + j + 1);
+    }
+    s->mesh.vertices = s->vertices;
+    s->mesh.indices = s->indices;
+    s->mesh.vertex_count = 4 * ring + 2;
+    s->mesh.triangle_count = count;
+    s->mesh.texture = &checker[TYRE][0];
+    s->adjacency = (int32_t *)malloc(sizeof(int32_t) * 3 * (size_t)count);
+    r3_mesh_build_adjacency(&s->mesh, s->adjacency);
+}
+
 /* ------------------------------------------------------------------------------------------------------------ */
 /* the terrain: one vertex array for drawing and for collision                                                  */
 /* ------------------------------------------------------------------------------------------------------------ */
@@ -265,14 +309,17 @@ static void make_terrain(void)
 static f3_world *world;
 static int body_color[MAX_BODIES];
 static f3_body *paddle, *held, *wrecker;
+static f3_vehicle *car;
+static float car_steering; /* where the steering wheel is, -1 (right) .. 1 (left) */
+static int key_held[256];
 static f3_vec3 held_anchor; /* in the held body's frame */
 static float held_distance;
 static int spawn_counter;
 
 static struct {
-    int show_panel, paused, shadows, contacts, sleep_tint, paddle_on, vsync, joints;
+    int show_panel, paused, shadows, contacts, sleep_tint, paddle_on, vsync, joints, follow;
     float time_scale;
-} settings = { 1, 0, 1, 0, 1, 1, 1, 0, 1.0f };
+} settings = { 1, 0, 1, 0, 1, 1, 1, 0, 0, 1.0f };
 
 static f3_body *spawn(f3_body_type type, f3_shape shape, f3_vec3 p, f3_quat q, int color)
 {
@@ -425,9 +472,91 @@ static void windmill(f3_vec3 hub)
     f3_world_create_joint(world, &jd);
 }
 
+/* a 1 t car: a chassis on four ray cast wheels, a light cabin welded on top. The wheels stick out of the chassis a
+   little, for the look: they do not collide, only the chassis and the cabin do. */
+#define CAR_BASE 2.6f   /* between the axles */
+#define CAR_TRACK 1.9f  /* between the left and right wheels */
+#define CAR_RADIUS 0.38f
+
+static f3_vehicle *spawn_car(f3_vec3 at, float heading)
+{
+    f3_quat q = f3_q_axis_angle(f3_v3(0, 1, 0), heading);
+    f3_body_def bd = f3_body_def_default();
+    bd.shape = f3_box(f3_v3(0.75f, 0.3f, 1.9f));
+    bd.position = at;
+    bd.orientation = q;
+    bd.density = 1000.0f / (1.5f * 0.6f * 3.8f);
+    f3_body *chassis = f3_world_create_body(world, &bd);
+    if (!chassis) return NULL;
+    body_color[chassis->index] = 0;
+    mesh_for(&bd.shape);
+    bd.shape = f3_box(f3_v3(0.62f, 0.25f, 0.9f));
+    bd.position = f3_add(at, f3_rotate(q, f3_v3(0.0f, 0.55f, -0.3f)));
+    bd.density = 40.0f;
+    f3_body *cabin = f3_world_create_body(world, &bd);
+    if (cabin) {
+        body_color[cabin->index] = 5;
+        mesh_for(&bd.shape);
+        f3_joint_def jd = f3_joint_def_default();
+        jd.type = F3_JOINT_FIXED;
+        jd.a = chassis;
+        jd.b = cabin;
+        jd.anchor = bd.position;
+        f3_world_create_joint(world, &jd);
+    }
+    f3_vehicle_def vd = f3_vehicle_def_default();
+    vd.chassis = chassis;
+    vd.wheel_count = 4; /* 0 front left, 1 front right, 2 rear left, 3 rear right */
+    for (int i = 0; i < 4; i++) {
+        f3_wheel_def *w = &vd.wheels[i];
+        w->position = f3_v3((i & 1 ? -0.5f : 0.5f) * CAR_TRACK, -0.2f, (i < 2 ? 0.5f : -0.5f) * CAR_BASE);
+        w->radius = CAR_RADIUS;
+        w->rest_length = 0.32f;
+        w->stiffness = 32000.0f;
+        w->damping = 3000.0f;
+    }
+    return f3_world_create_vehicle(world, &vd);
+}
+
+/* the arrows: throttle (or brake, then reverse), steering that turns at a steady rate and less at speed (inner
+   front wheel more, Ackermann), B the handbrake on the rear wheels; four-wheel drive, 40 % front */
+static void drive_car(float dt)
+{
+    if (!car) return;
+    float speed = f3_vehicle_speed(car);
+    float turn = (float)(key_held[VK_LEFT] - key_held[VK_RIGHT]);
+    float step = 3.0f * dt;
+    car_steering += f3_clampf(turn - car_steering, -step, step);
+    float lock = 0.6f / (1.0f + 0.08f * fabsf(speed)), angle = car_steering * lock;
+    float inner = 0.0f, outer = 0.0f;
+    if (fabsf(angle) > 1e-4f) {
+        float radius = CAR_BASE / tanf(fabsf(angle));
+        inner = atanf(CAR_BASE / (radius - 0.5f * CAR_TRACK));
+        outer = atanf(CAR_BASE / (radius + 0.5f * CAR_TRACK));
+    }
+    float sign = angle < 0.0f ? -1.0f : 1.0f;
+    car->wheels[0].steering = sign * (angle > 0.0f ? inner : outer); /* the left wheel is inside a left turn */
+    car->wheels[1].steering = sign * (angle > 0.0f ? outer : inner);
+
+    float throttle = (float)(key_held[VK_UP] - key_held[VK_DOWN]), drive = 0.0f, brake = 0.0f;
+    if (throttle > 0.0f) {
+        if (speed < -0.5f) brake = 3000.0f; else drive = 1.0f;
+    } else if (throttle < 0.0f) {
+        if (speed > 0.5f) brake = 3000.0f; else drive = -0.6f;
+    }
+    float torque = 2000.0f * drive * f3_maxf(1.0f - fabsf(speed) / 24.0f, 0.0f);
+    for (int i = 0; i < 4; i++) {
+        car->wheels[i].drive_torque = torque * (i < 2 ? 0.2f : 0.3f);
+        car->wheels[i].brake_torque = brake * (i < 2 ? 0.6f : 0.4f);
+    }
+    if (key_held['B']) car->wheels[2].brake_torque = car->wheels[3].brake_torque = 4000.0f;
+}
+
 static void reset_world(void)
 {
     held = NULL;
+    car = NULL;
+    car_steering = 0.0f;
     f3_world_clear(world);
     noise_state = 7;
     spawn_counter = 0;
@@ -446,8 +575,8 @@ static void reset_world(void)
         f3_vec3 p = i < 2 ? f3_v3(s * (WORLD_HALF - 0.5f), 4.5f, 0.0f) : f3_v3(0.0f, 4.5f, s * (WORLD_HALF - 0.5f));
         spawn(F3_STATIC, f3_box(h), p, f3_q_identity(), GREY);
     }
-    /* a ramp and some steps */
-    spawn(F3_STATIC, f3_box(f3_v3(3.0f, 0.15f, 1.5f)), f3_v3(-6.0f, 1.0f, 5.0f), f3_q_axis_angle(f3_v3(0, 0, 1), -20.0f * PI / 180.0f), GREY);
+    /* a ramp, wide enough for the car between the spheres rolling down its edges, and some steps */
+    spawn(F3_STATIC, f3_box(f3_v3(3.0f, 0.15f, 2.0f)), f3_v3(-6.0f, 1.0f, 5.0f), f3_q_axis_angle(f3_v3(0, 0, 1), -20.0f * PI / 180.0f), GREY);
     for (int i = 0; i < 4; i++)
         spawn(F3_STATIC, f3_box(f3_v3(0.5f, 0.2f + 0.2f * (float)i, 1.5f)), f3_v3(5.0f + (float)i, 0.2f + 0.2f * (float)i, 5.5f),
               f3_q_identity(), GREY);
@@ -461,16 +590,19 @@ static void reset_world(void)
     for (int i = 0; i < 10; i++)
         spawn(F3_DYNAMIC, f3_box(f3_v3(0.6f, 0.15f, 0.6f)), f3_v3(7.0f, 0.15f + 0.31f * (float)i, -2.0f),
               f3_q_axis_angle(f3_v3(0, 1, 0), (float)i * 0.3f), 2 + (i & 1));
-    /* capsules lying in a pile, spheres at the top of the ramp */
+    /* capsules lying in a pile, spheres at the top of the ramp, on its edges */
     for (int i = 0; i < 6; i++)
         spawn(F3_DYNAMIC, f3_capsule(0.2f, 0.6f), f3_v3(-6.0f + (float)(i % 3) * 0.5f, 0.3f + (float)(i / 3) * 0.45f, -3.0f),
               f3_q_axis_angle(f3_v3(1, 0, 0), PI * 0.5f), 3);
-    for (int i = 0; i < 4; i++) spawn(F3_DYNAMIC, f3_sphere(0.35f), f3_v3(-8.0f, 3.0f + (float)i, 4.5f + (float)(i % 2) * 0.8f), f3_q_identity(), i);
+    for (int i = 0; i < 4; i++) spawn(F3_DYNAMIC, f3_sphere(0.35f), f3_v3(-8.0f, 3.0f + (float)i, i % 2 ? 6.6f : 3.4f), f3_q_identity(), i);
 
     /* joints: a wrecking ball beside the pyramid, a bridge of planks on hinges, a windmill turned by a motor */
     wrecker = wrecking_ball(f3_v3(-4.6f, 7.0f, -6.5f), 8);
     bridge(f3_v3(-3.0f, 1.5f, 8.5f), f3_v3(3.0f, 1.5f, 8.5f), 12, 1.04f);
     windmill(f3_v3(6.0f, 2.6f, -7.2f));
+
+    /* the car, facing the ramp */
+    car = spawn_car(f3_v3(2.5f, 0.9f, 5.0f), -0.5f * PI);
 }
 
 /* ------------------------------------------------------------------------------------------------------------ */
@@ -519,6 +651,19 @@ static void camera_look_at(f3_vec3 eye, f3_vec3 target)
     camera.pitch = asinf(d.y);
 }
 
+/* the chase camera: behind the car and above it, eased towards there, looking a little ahead of it */
+static void follow_car(float dt)
+{
+    if (!car || !settings.follow) return;
+    const f3_body *c = car->chassis;
+    f3_vec3 fwd = f3_rotate(c->orientation, car->forward);
+    fwd = f3_normalize(f3_v3(fwd.x, 0.0f, fwd.z));
+    f3_vec3 want = f3_add(c->position, f3_v3(-7.5f * fwd.x, 3.2f, -7.5f * fwd.z));
+    want.y = f3_maxf(want.y, terrain_height(want.x, want.z) + 1.0f);
+    f3_vec3 eye = f3_lerp(camera.eye, want, 1.0f - expf(-4.0f * dt));
+    camera_look_at(eye, f3_add(c->position, f3_v3(2.0f * fwd.x, 0.6f, 2.0f * fwd.z)));
+}
+
 /* the ray through a pixel of the colour buffer, unit length */
 static f3_vec3 pixel_ray(int x, int y)
 {
@@ -535,16 +680,18 @@ static f3_vec3 pixel_ray(int x, int y)
 /* drawing                                                                                                      */
 /* ------------------------------------------------------------------------------------------------------------ */
 
-static r3_mat4 body_matrix(const f3_body *b)
+static r3_mat4 pose_matrix(f3_vec3 p, f3_quat q)
 {
-    f3_mat3 r = f3_q_to_mat3(b->orientation);
+    f3_mat3 r = f3_q_to_mat3(q);
     r3_mat4 m = r3_mat4_identity();
     m.m[0] = r.c0.x; m.m[1] = r.c0.y; m.m[2] = r.c0.z;
     m.m[4] = r.c1.x; m.m[5] = r.c1.y; m.m[6] = r.c1.z;
     m.m[8] = r.c2.x; m.m[9] = r.c2.y; m.m[10] = r.c2.z;
-    m.m[12] = b->position.x; m.m[13] = b->position.y; m.m[14] = b->position.z;
+    m.m[12] = p.x; m.m[13] = p.y; m.m[14] = p.z;
     return m;
 }
+
+static r3_mat4 body_matrix(const f3_body *b) { return pose_matrix(b->position, b->orientation); }
 
 static r3_sprite contact_sprites[4096];
 static int triangles_drawn;
@@ -584,6 +731,18 @@ static void render(void)
         r3_draw_mesh(&ctx, &m, &matrix);
         triangles_drawn += m.triangle_count;
     }
+    /* the car's wheels, where the vehicle puts them: steered and turning */
+    for (int i = 0; car && i < car->wheel_count; i++) {
+        f3_vec3 p;
+        f3_quat q;
+        f3_vehicle_wheel_transform(car, i, &p, &q);
+        r3_mat4 matrix = pose_matrix(p, q);
+        r3_mesh m = tyre.mesh;
+        int variant = settings.sleep_tint && !car->chassis->awake ? 1 : 0;
+        m.texture = &checker[TYRE][variant];
+        r3_draw_mesh(&ctx, &m, &matrix);
+        triangles_drawn += m.triangle_count;
+    }
 
     if (settings.shadows) {
         for (int i = 0; i < capacity; i++) {
@@ -594,6 +753,13 @@ static void render(void)
             if (!m) continue;
             r3_mat4 matrix = body_matrix(b);
             r3_draw_shadow_volume(&ctx, m, &matrix, sun, 15.0f);
+        }
+        for (int i = 0; car && i < car->wheel_count; i++) {
+            f3_vec3 p;
+            f3_quat q;
+            f3_vehicle_wheel_transform(car, i, &p, &q);
+            r3_mat4 matrix = pose_matrix(p, q);
+            r3_draw_shadow_volume(&ctx, &tyre.mesh, &matrix, sun, 15.0f);
         }
         r3_apply_shadows(&ctx);
     }
@@ -638,7 +804,6 @@ static void render(void)
 
 static HWND window;
 static int running = 1;
-static int key_held[256];
 static r3_ui_input ui_input;
 static int mouse_x = -1, mouse_y = -1, mouse_down, looking, click_pending;
 static POINT look_last;
@@ -737,11 +902,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
     case WM_KEYDOWN: case WM_SYSKEYDOWN: {
         int repeat = (lp >> 30) & 1;
         if (wp < 256) key_held[wp] = 1;
-        switch (wp) {
-        case VK_UP: ui_input.up = 1; break;
-        case VK_DOWN: ui_input.down = 1; break;
-        case VK_LEFT: ui_input.left = 1; break;
-        case VK_RIGHT: ui_input.right = 1; break;
+        switch (wp) { /* the arrows drive the car */
         case VK_RETURN: ui_input.activate = 1; break;
         case VK_BACK: ui_input.back = 1; break;
         }
@@ -759,6 +920,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         case 'P': settings.paused = !settings.paused; break;
         case 'C': settings.contacts = !settings.contacts; break;
         case 'J': settings.joints = !settings.joints; break;
+        case 'F': settings.follow = !settings.follow; break;
         case 'Z': settings.sleep_tint = !settings.sleep_tint; break;
         case 'H': settings.shadows = !settings.shadows; break;
         case 'V': settings.vsync = !settings.vsync; break;
@@ -892,7 +1054,8 @@ static void draw_ui(double render_ms, double fps)
         r3_ui_label(&ui, "physics %.2f ms", physics_ms);
         r3_ui_label(&ui, "%d bodies, %d awake", st.bodies, st.awake_bodies);
         r3_ui_label(&ui, "%d pairs, %d contacts", st.pairs, st.contacts);
-        r3_ui_label(&ui, "%d joints", st.joints);
+        r3_ui_label(&ui, "%d joints, %d vehicle", st.joints, st.vehicles);
+        if (car) r3_ui_label(&ui, "car %.0f km/h", fabsf(f3_vehicle_speed(car)) * 3.6f);
         r3_ui_label(&ui, "%dx%d, %d tris", width, height, triangles_drawn);
         r3_ui_checkbox(&ui, "Paused (P)", &settings.paused);
         if (r3_ui_checkbox(&ui, "Paddle", &settings.paddle_on) && paddle)
@@ -900,6 +1063,7 @@ static void draw_ui(double render_ms, double fps)
         r3_ui_checkbox(&ui, "Shadows (H)", &settings.shadows);
         r3_ui_checkbox(&ui, "Contacts (C)", &settings.contacts);
         r3_ui_checkbox(&ui, "Joints (J)", &settings.joints);
+        r3_ui_checkbox(&ui, "Follow car (F)", &settings.follow);
         r3_ui_checkbox(&ui, "Sleep tint (Z)", &settings.sleep_tint);
         r3_ui_checkbox(&ui, "VSync (V)", &settings.vsync);
         r3_ui_slider(&ui, "Time", &settings.time_scale, 0.05f, 2.0f);
@@ -920,7 +1084,7 @@ static void draw_ui(double render_ms, double fps)
         panel_bottom[1] = ui.cursor_y + 4 * s;
         r3_ui_panel_end(&ui);
     }
-    const char *help = "LMB drag  RMB+WASD fly  wheel  Space shoot  1-5 spawn  R reset  P pause  F1 panel";
+    const char *help = "arrows drive  B handbrake  F follow  LMB drag  RMB+WASD fly  Space shoot  1-5 spawn  R reset  F1 panel";
     if (r3_ui_text_width(&ui, help) + 12 * s <= width) r3_ui_text(&ui, 6 * s, height - line - 4 * s, dim, "%s", help);
     r3_ui_end(&ui);
 }
@@ -939,6 +1103,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         MessageBoxA(NULL, "Out of memory", "F3D demo", MB_ICONERROR);
         return 1;
     }
+    build_tyre(CAR_RADIUS, 0.26f);
     reset_world();
     scratch = (r3_clip_vertex *)malloc(sizeof *scratch * (size_t)scratch_capacity);
     set_resolution(resolution);
@@ -1013,6 +1178,25 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
             f3_world_step(world, FIXED_DT);
         }
         settings.joints = 0;
+        /* the car up the ramp at full throttle, caught in the air (readme_car.bmp) */
+        reset_world();
+        key_held[VK_UP] = 1;
+        for (int step = 0, airborne = 0; step <= 300 && car; step++) {
+            drive_car(FIXED_DT);
+            f3_world_step(world, FIXED_DT);
+            int flying = car->chassis->position.x < -8.0f;
+            for (int i = 0; i < car->wheel_count; i++) flying &= !car->wheels[i].contact;
+            airborne = flying ? airborne + 1 : 0;
+            if (airborne == 8 || step == 300) {
+                f3_vec3 c = car->chassis->position; /* from the sunny side */
+                camera_look_at(f3_v3(c.x + 4.0f, 2.4f, c.z - 7.5f), f3_v3(c.x + 0.8f, c.y - 0.4f, c.z));
+                render();
+                snprintf(path, sizeof path, "%s\\readme_car.bmp", folder);
+                save_bmp_565(path, color_buffer, width, height);
+                break;
+            }
+        }
+        key_held[VK_UP] = 0;
         return 0;
     }
 
@@ -1095,6 +1279,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         if (dt > 0.1f) dt = 0.1f;
         last = now;
         fly(dt);
+        follow_car(dt);
         handle_click();
 
         /* fixed steps of 1/60 s, at most 4 a frame */
@@ -1104,6 +1289,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
             double begin = now_seconds();
             while (accumulator >= FIXED_DT && steps < 4) {
                 drag(FIXED_DT);
+                drive_car(FIXED_DT);
                 f3_world_step(world, FIXED_DT);
                 accumulator -= FIXED_DT;
                 steps++;
@@ -1116,6 +1302,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
                 f3_body *b = f3_world_body(world, i);
                 if (b && b->type == F3_DYNAMIC && b->position.y < -20.0f) {
                     if (b == held) held = NULL;
+                    if (car && b == car->chassis) car = NULL; /* its vehicle goes with it */
                     f3_world_destroy_body(world, b);
                 }
             }

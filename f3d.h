@@ -8,6 +8,7 @@
  *   - solver: sequential impulses with warm starting, Coulomb friction (circular cone), restitution, Baumgarte
  *     position correction, substeps
  *   - joints: ball, hinge, slider, fixed and distance (rod, rope, spring), with limits, motors and friction
+ *   - vehicles: ray cast wheels with suspension, tyre grip (a friction circle), drive, brakes and steering
  *   - sweep and prune broadphase, islands that fall asleep and wake up together
  *   - ray casts against the whole world
  *
@@ -237,12 +238,99 @@ void f3_joint_set_limit(f3_joint *joint, int enable, float lower, float upper);
 void f3_joint_set_motor(f3_joint *joint, int enable, float speed, float max_force);
 void f3_joint_set_spring(f3_joint *joint, float hz, float damping, float length); /* length <= 0 keeps it */
 
+/* ---- vehicles --------------------------------------------------------------------------------------------- */
+
+#define F3_MAX_WHEELS 8
+
+/*
+ * A vehicle is a dynamic chassis body with wheels that are not bodies: each wheel casts a ray down the chassis' up
+ * axis from where its suspension is mounted, and where the ray finds ground it pushes the chassis up with a spring
+ * and damper and grips the ground with its tyre. A tyre's grip is a friction circle: the ground's force on it along
+ * the wheel (driving and braking) and across it (cornering) together are at most friction * the suspension force,
+ * so a wheel driven too hard spins, one braked too hard locks and skids, and a car cornering too fast slides. Below
+ * that a tyre gives sideways like a real one: it pushes back in proportion to its slip angle (the angle between
+ * where it points and where it goes), so cars understeer or oversteer by how their grip is spread. Every wheel
+ * spins with its own inertia: drive_torque turns it, brake_torque holds it, the ground turns it as it rolls.
+ * The wheels touch the ground only: they go through walls (the chassis does not), so keep the chassis' shape around
+ * them. Set the inputs on its wheels at any time: a vehicle wakes up when they change, and stays awake while a
+ * wheel is driven.
+ *
+ * Chassis-local axes: up (default +Y) and forward (default +Z); the axles run along up x forward (+X, the left).
+ * Positive steering turns the car left (right-handed about up), positive drive_torque drives it forward.
+ */
+typedef struct {
+    f3_vec3 position;           /* chassis-local: where the suspension is mounted, the top of the wheel centre's travel */
+    float radius;
+    float rest_length;          /* how far the wheel centre hangs below position with nothing pushing it up, metres */
+    float stiffness;            /* suspension spring, N/m */
+    float damping;              /* suspension damper, N s/m */
+    float friction;             /* the tyre's; combined with the ground's friction like two bodies' are */
+    float cornering_stiffness;  /* sideways force per radian of slip angle, per newton of load; 0: no give at all */
+    float inertia;              /* kg m^2 about the axle */
+} f3_wheel_def;
+
+f3_wheel_def f3_wheel_def_default(void); /* radius 0.4, rest_length 0.3, for a car of about 1000 kg on 4 wheels */
+
+typedef struct {
+    f3_body *chassis;           /* dynamic */
+    f3_vec3 up, forward;        /* chassis-local */
+    int wheel_count;            /* 1 .. F3_MAX_WHEELS */
+    f3_wheel_def wheels[F3_MAX_WHEELS];
+    void *user;
+} f3_vehicle_def;
+
+f3_vehicle_def f3_vehicle_def_default(void);
+
+typedef struct {
+    /* settings, change freely */
+    f3_vec3 position;
+    float radius, rest_length, stiffness, damping, friction, cornering_stiffness, inertia;
+    /* input, change freely */
+    float steering;             /* radians */
+    float drive_torque;         /* N m on the wheel, positive drives forward */
+    float brake_torque;         /* N m: the most the brake can hold the wheel with */
+    /* read */
+    float spin;                 /* rad/s about the axle, positive rolling forward */
+    float rotation;             /* radians the wheel has turned (-pi..pi), for drawing it */
+    float suspension_length;    /* from position to the wheel centre along -up: rest_length in the air */
+    int contact;                /* 1 when it is on the ground; ground and the four below are only set then */
+    f3_body *ground;
+    f3_vec3 contact_point, contact_normal;
+    float suspension_force;     /* N, last substep */
+    float longitudinal_force, lateral_force; /* the tyre's grip, N: along the wheel (+ forward) and across it (+ left) */
+    float longitudinal_slip;    /* m/s: how much faster the tyre's surface moves than the ground under it (+ spinning) */
+    float lateral_slip;         /* m/s: how fast it slides across (+ left) */
+    /* internal */
+    f3_vec3 rg, rc, n, f, s;
+    float normal_mass, longitudinal_mass, lateral_mass, lateral_gamma, gamma, bias, stop_mass, stop_bias;
+    float normal_impulse, stop_impulse, longitudinal_impulse, lateral_impulse, brake_impulse;
+    float last_input[3];        /* steering, drive and brake as the last substep saw them */
+} f3_wheel;
+
+typedef struct f3_vehicle {
+    f3_body *chassis;
+    f3_vec3 up, forward;        /* chassis-local, unit length and perpendicular */
+    int wheel_count;
+    f3_wheel wheels[F3_MAX_WHEELS];
+    void *user;
+    /* internal */
+    int index, in_use;
+    float h;                    /* the substep being solved */
+} f3_vehicle;
+
+/* how fast the chassis moves along its forward axis, m/s */
+float f3_vehicle_speed(const f3_vehicle *vehicle);
+/* where a wheel is and how it is turned (steering, then its rotation about the axle), for drawing a wheel modelled
+   in chassis-local axes around its centre */
+void f3_vehicle_wheel_transform(const f3_vehicle *vehicle, int wheel, f3_vec3 *position, f3_quat *orientation);
+
 /* ---- world ------------------------------------------------------------------------------------------------ */
 
 typedef struct {
     f3_vec3 gravity;
     int max_bodies;
     int max_joints;
+    int max_vehicles;
     int substeps;               /* each f3_world_step runs this many steps of dt / substeps */
     int velocity_iterations;
     int relax_iterations;       /* after the positions move: take the push-out velocity back out of the bodies */
@@ -265,7 +353,7 @@ typedef struct {
 } f3_raycast_hit;
 
 typedef struct {
-    int bodies, awake_bodies, pairs, manifolds, contacts, joints;
+    int bodies, awake_bodies, pairs, manifolds, contacts, joints, vehicles;
     double step_ms;
 } f3_world_stats;
 
@@ -282,11 +370,18 @@ void f3_world_step(f3_world *world, float dt);
 f3_joint *f3_world_create_joint(f3_world *world, const f3_joint_def *def);
 void f3_world_destroy_joint(f3_world *world, f3_joint *joint);
 
-/* bodies (joints) in creation order, with gaps where they were destroyed (NULL) */
+/* NULL when the world has max_vehicles already or the definition is invalid (no dynamic chassis, no wheels or more
+   than F3_MAX_WHEELS, a wheel with no radius, up and forward parallel). Destroying the chassis destroys it. */
+f3_vehicle *f3_world_create_vehicle(f3_world *world, const f3_vehicle_def *def);
+void f3_world_destroy_vehicle(f3_world *world, f3_vehicle *vehicle);
+
+/* bodies (joints, vehicles) in creation order, with gaps where they were destroyed (NULL) */
 int f3_world_body_capacity(const f3_world *world);
 f3_body *f3_world_body(f3_world *world, int index);
 int f3_world_joint_capacity(const f3_world *world);
 f3_joint *f3_world_joint(f3_world *world, int index);
+int f3_world_vehicle_capacity(const f3_world *world);
+f3_vehicle *f3_world_vehicle(f3_world *world, int index);
 
 /* the contacts of the last step */
 const f3_manifold *f3_world_manifolds(const f3_world *world, int *count);

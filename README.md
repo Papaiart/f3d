@@ -6,13 +6,13 @@
 ramp with four balls and a tower of planks](docs/images/hero.png)
 
 *A rain of 40 bodies over a terrain mesh while a heavy ball goes through the pyramid, drawn by the
-[R3D](https://github.com/Papaiart/r3d) software renderer at 480 x 270 (shown at 2x). With all 118 bodies and 24
-joints in the scene a physics step takes 0.71 ms on average on one core of a desktop CPU. Rendered by
+[R3D](https://github.com/Papaiart/r3d) software renderer at 480 x 270 (shown at 2x). With all 120 bodies, 25
+joints and a car in the scene a physics step takes 0.77 ms on average on one core of a desktop CPU. Rendered by
 `f3d_demo --readme` ([demo/main.c](demo/main.c)).*
 
 F3D simulates spheres, capsules and boxes that fall, roll, slide, stack and bounce, against each other and
-against triangle meshes, and joins them with ball, hinge, slider, fixed and distance joints. It needs only the C
-standard library, keeps no global state, and the same scene stepped
+against triangle meshes, joins them with ball, hinge, slider, fixed and distance joints, and drives cars on ray
+cast wheels. It needs only the C standard library, keeps no global state, and the same scene stepped
 the same way gives the same result bit for bit. It draws nothing: read each body's position and orientation and
 draw it with whatever renderer you use.
 
@@ -28,6 +28,8 @@ draw it with whatever renderer you use.
 - Substeps, a sweep and prune broad phase, and islands that fall asleep and wake up together
 - Joints: **ball**, **hinge**, **slider**, **fixed** and **distance** (rod, rope or spring), with limits, motors and
   friction, between two bodies or a body and the world
+- Vehicles: ray cast wheels with a spring and damper, tyres that grip inside a friction circle and give sideways
+  with their slip angle, wheels that spin with their own inertia, drive torque, brakes and steering
 - Static, kinematic and dynamic bodies; forces, impulses, ray casts, and rotation locked about chosen axes (characters)
 - A mesh takes positions with any stride and 16- or 32-bit indices, so a renderer's vertex array goes in as it is
 
@@ -37,7 +39,7 @@ draw it with whatever renderer you use.
 
 ## Getting started
 
-The sources can be dropped into any project: add the four `.c` files and include `f3d.h`. CMake is there for
+The sources can be dropped into any project: add the five `.c` files and include `f3d.h`. CMake is there for
 convenience:
 
 ```bash
@@ -56,11 +58,12 @@ target_link_libraries(my_game PRIVATE f3d::f3d)
 
 | Files | What they are |
 |---|---|
-| `f3d.h` | The API: shapes, bodies, joints, the world, contacts, ray casts |
+| `f3d.h` | The API: shapes, bodies, joints, vehicles, the world, contacts, ray casts |
 | `f3d_math.h` | Vectors, quaternions and 3x3 matrices, all `static inline` |
 | `f3d_world.c` | Bodies, the step (broad phase, solver, integration, sleeping) and ray casts |
 | `f3d_collide.c` | The narrow phase: contact manifolds for every pair of shapes |
 | `f3d_joint.c` | The joints: their velocity constraints and the position pass |
+| `f3d_vehicle.c` | The vehicles: the wheels' rays, suspension, tyres, drive and brakes |
 | `f3d_mesh.c` | Triangle meshes and their bounding volume hierarchy (`f3d_internal.h` is private to the engine) |
 | `demo/main.c` | The Windows demo in the pictures, drawn with R3D |
 | `tests/test_f3d.c` | The tests, run by `ctest` |
@@ -183,6 +186,63 @@ is left of each error, without touching their velocities. A joint therefore neve
 and a 2800 kg ball swinging on a chain of 9 kg links (300 : 1) only opens its joints by up to 2 cm instead of
 throwing the chain around. Limits are speculative, like contacts: a joint may reach its limit in a substep and no further.
 
+## Vehicles
+
+![A red car with a grey cabin in the air over the end of a ramp, its wheels hanging down on their springs](docs/images/car.png)
+
+*The demo's car at full throttle off the end of the ramp, its wheels hanging at the full length of their springs.*
+
+A vehicle is a dynamic chassis body with wheels that are not bodies. Each wheel casts a ray down the chassis' up
+axis from where its suspension is mounted; where the ray finds ground, a spring and damper push the chassis up and
+the tyre grips the ground. The ground can be anything: a mesh, a box, a kinematic platform, or a dynamic body,
+which gets the opposite push.
+
+```c
+f3_vehicle_def vd = f3_vehicle_def_default();      /* chassis-local up +Y, forward +Z (axles along +X) */
+vd.chassis = chassis;                              /* a dynamic body, here a 1000 kg box */
+vd.wheel_count = 4;
+for (int i = 0; i < 4; i++)                        /* where each suspension is mounted, chassis-local */
+    vd.wheels[i].position = f3_v3(i & 1 ? -0.8f : 0.8f, -0.2f, i < 2 ? 1.4f : -1.4f);
+f3_vehicle *car = f3_world_create_vehicle(world, &vd);
+
+/* before each step, from the input */
+car->wheels[0].steering = car->wheels[1].steering = 0.4f * steer;  /* radians, positive turns left */
+car->wheels[2].drive_torque = car->wheels[3].drive_torque = 800.0f * throttle;  /* N m, rear-wheel drive */
+for (int i = 0; i < 4; i++) car->wheels[i].brake_torque = 3000.0f * brake;     /* the most the brake holds */
+
+/* drawing a wheel modelled around its centre in chassis-local axes: steered and turned as it rolls */
+f3_vehicle_wheel_transform(car, i, &position, &orientation);
+float kmh = f3_vehicle_speed(car) * 3.6f;
+```
+
+| `f3_wheel_def` | Default | |
+|---|---|---|
+| `position` | | Chassis-local: the top of the wheel centre's travel |
+| `radius`, `rest_length` | 0.4, 0.3 | The wheel, and how far its centre hangs below `position` with nothing under it |
+| `stiffness`, `damping` | 30000, 2500 | The spring (N/m) and damper (N s/m): 8 cm of sag and about 1.7 Hz for 1000 kg on 4 wheels |
+| `friction` | 1 | The tyre's, combined with the ground's like two bodies' frictions |
+| `cornering_stiffness` | 12 | Sideways grip per radian of slip angle, per newton of load: full grip at about 5° |
+| `inertia` | 1.6 | kg m² about the axle (a 20 kg disc) |
+
+The settings can be changed on `car->wheels[i]` at any time, as can the inputs: `steering`, `drive_torque` and
+`brake_torque`. A vehicle wakes up when its inputs change and stays awake while a wheel is driven. Each wheel
+reports its `spin` (rad/s) and `rotation`, its `suspension_length`, whether it has `contact` and with which
+`ground` body, `contact_point` and `contact_normal`, the `suspension_force`, the tyre's `longitudinal_force` and
+`lateral_force`, and how fast it slips: `longitudinal_slip` (its surface faster than the ground: spinning) and
+`lateral_slip` (sliding sideways). Destroying the chassis destroys the vehicle; a car whose ground is destroyed falls.
+
+**How vehicles are solved.** Each substep every wheel casts its ray, then three rows between the chassis and the
+ground at the contact point join the contacts and joints in the sequential impulse passes, warm started from the
+last substep. The suspension is a soft constraint along the ground's normal (the implicit spring of
+`stiffness` and `damping`, so a stiff spring under a light chassis cannot blow up) that only pushes, with a rigid
+bump stop past the top of its travel. Along the wheel the tyre's surface moves at spin × radius, so that row takes
+the wheel's spin too: drive torque spins the wheel, the ground's impulse slows it and pushes the car, a free wheel
+is spun up by the ground, and a brake (a row on the spin, up to `brake_torque`) holds it. Across the wheel the row is
+soft: the tyre pushes back in proportion to its slip angle, like a real one, which also keeps four wheels that do
+not point exactly the same way from fighting each other. Both tyre rows together stay inside the friction circle of
+friction × the suspension force, so a wheel driven too hard spins, one braked too hard locks and skids, and a car
+cornering too fast slides.
+
 ## Meshes
 
 ```c
@@ -234,14 +294,14 @@ from its own corrections. Bounces happen above `restitution_threshold` (1 m/s) o
 | `substeps` | 2 | Steps of `dt / substeps` per `f3_world_step` |
 | `velocity_iterations`, `relax_iterations` | 8, 3 | Solver passes per substep |
 | `joint_iterations` | 4 | Position passes per substep that take the joints' errors out |
-| `max_bodies`, `max_joints` | 1024, 1024 | Made with the world; their addresses stay the same |
+| `max_bodies`, `max_joints`, `max_vehicles` | 1024, 1024, 16 | Made with the world; their addresses stay the same |
 | `contact_margin` | 0.02 | Speculative distance, metres |
 | `baumgarte`, `linear_slop`, `max_correction_velocity` | 0.2, 0.005, 3 | Push-out: fraction per step, allowed overlap, top speed |
 | `sleep_linear`, `sleep_angular`, `time_to_sleep` | 0.05, 0.08, 0.5 | Slower than this for this long and an island sleeps |
 
 ## Sleeping
 
-Bodies in contact or on a joint form islands. An island falls asleep when every body in it has been slower than the sleep
+Bodies in contact or on a joint form islands, and so do a car and the dynamic body its wheels stand on. An island falls asleep when every body in it has been slower than the sleep
 thresholds for `time_to_sleep` seconds; a sleeping body costs nothing until something awake touches it, a moving
 kinematic body carries it, or its support is destroyed, and then its whole island wakes up. `can_sleep = 0` keeps
 a body (and its island) awake.
@@ -262,10 +322,14 @@ meshes through their hierarchy. `f3_body_raycast` tests a single body. The demo 
 `f3d_demo` is a Win32 program drawn with R3D: a 64 x 64 terrain mesh with hills, walls, a ramp, steps, a pyramid,
 a tower of planks, capsules and a kinematic paddle sweeping through the middle, and joints: a wrecking ball on a
 chain beside the pyramid (drag it back and let go), a bridge of planks on hinges and a windmill whose two welded
-blades a hinge motor turns.
+blades a hinge motor turns. A car with a cabin welded on stands in front of the ramp: it has four-wheel drive,
+brakes that reverse once it has stopped, Ackermann steering that turns less at speed, and a handbrake on the rear
+wheels.
 
 | Key | Action |
 |---|---|
+| Arrows, B | Drive the car, handbrake |
+| F | Follow the car with the camera |
 | Left mouse | Pick up and drag a body (the wheel moves it nearer or further) |
 | Right mouse + W A S D, Q E | Fly (hold Shift to go faster) |
 | Space | Shoot a heavy ball |
@@ -280,7 +344,7 @@ blades a hinge motor turns.
 
 ## Tests
 
-`ctest` runs one program of 32 tests. Where physics has a formula, the engine is held to it: a sphere rolls
+`ctest` runs one program of 39 tests. Where physics has a formula, the engine is held to it: a sphere rolls
 down a mesh ramp at 5/7 g sin θ, a box slides at g (sin θ - μ cos θ) and stays put when μ > tan θ, a ball bounces
 back to e² of its height, equal masses swap velocities in an elastic collision with the momentum kept, rolling
 resistance stops a ball where it should. The others check resting heights on boxes and across the seams of a
@@ -300,11 +364,20 @@ ground and falling asleep, two boxes welded into an L that land as one, a rope t
 rod that keeps its length, that bodies on a joint do not collide unless asked to, and that a chain sleeps and
 wakes as one island and loses only the joints of a link that is destroyed.
 
+So are the vehicles: a 1000 kg car bounces on its four springs at 2π √(m / 4k) and settles at its sag with the
+springs carrying its weight, rear-wheel drive accelerates it at 2T / r / (m + 4I / r²) with every wheel rolling and
+a free wheel taking I a / r² to spin up, locked wheels skid it to a stop in v² / (2μg), and on a 20° slope its
+brakes hold it and, released, it rolls down at g sin θ / (1 + 4I / (m r²)). The others check wheelspin, that
+Ackermann steering turns it at speed / R, that at 20 m/s no tyre turns it harder than its grip allows, a drive over
+a bumpy terrain mesh, that it sleeps and wakes (with the platform it is parked on, too), and that it falls when
+the platform is destroyed.
+
 ## Limits
 
 No mesh against mesh (meshes are static or kinematic), one shape per body (no compounds), joints only between
 pairs of bodies (no motors on a ball joint, no cone or twist limits), and nothing continuous for fast rotation
-beyond the speculative margin.
+beyond the speculative margin. A vehicle's wheels are rays: they touch the ground under their centres only, so
+they go through walls and miss a kerb until it is under them; keep the chassis' shape around them.
 
 ## License and credit
 

@@ -32,6 +32,8 @@ struct f3_world {
     f3_joint *joints;
     int joint_capacity, joint_count;
     f3_body ground;          /* what a joint with no second body is joined to: static, at the origin */
+    f3_vehicle *vehicles;
+    int vehicle_capacity, vehicle_count;
     int scratch[SCRATCH_TRIANGLES];
     f3_world_stats stats;
 };
@@ -101,6 +103,7 @@ f3_world_def f3_world_def_default(void)
     d.gravity = f3_v3(0.0f, -9.81f, 0.0f);
     d.max_bodies = 1024;
     d.max_joints = 1024;
+    d.max_vehicles = 16;
     d.substeps = 2;
     d.velocity_iterations = 8;
     d.relax_iterations = 3;
@@ -313,7 +316,9 @@ f3_world *f3_world_create(const f3_world_def *def)
     w->island_awake = (int *)malloc(sizeof *w->island_awake * (size_t)w->capacity);
     w->joint_capacity = d.max_joints > 0 ? d.max_joints : 0;
     w->joints = (f3_joint *)calloc((size_t)(w->joint_capacity > 0 ? w->joint_capacity : 1), sizeof *w->joints);
-    if (!w->bodies || !w->order || !w->parent || !w->island_sleep || !w->island_awake || !w->joints) {
+    w->vehicle_capacity = d.max_vehicles > 0 ? d.max_vehicles : 0;
+    w->vehicles = (f3_vehicle *)calloc((size_t)(w->vehicle_capacity > 0 ? w->vehicle_capacity : 1), sizeof *w->vehicles);
+    if (!w->bodies || !w->order || !w->parent || !w->island_sleep || !w->island_awake || !w->joints || !w->vehicles) {
         f3_world_destroy(w);
         return NULL;
     }
@@ -337,6 +342,7 @@ void f3_world_destroy(f3_world *world)
     free(world->island_sleep);
     free(world->island_awake);
     free(world->joints);
+    free(world->vehicles);
     free(world);
 }
 
@@ -397,6 +403,12 @@ void f3_world_destroy_body(f3_world *world, f3_body *body)
 {
     if (!body || !body->in_use) return;
     while (body->joint_list >= 0) f3_world_destroy_joint(world, &world->joints[body->joint_list]);
+    for (int i = 0; i < world->vehicle_capacity; i++) {
+        f3_vehicle *v = &world->vehicles[i];
+        if (!v->in_use) continue;
+        if (v->chassis == body) f3_world_destroy_vehicle(world, v);
+        else f3__vehicle_forget(v, body);
+    }
     /* whatever rested on it must fall */
     for (int i = 0; i < world->capacity; i++) {
         f3_body *o = &world->bodies[i];
@@ -416,8 +428,10 @@ void f3_world_clear(f3_world *world)
 {
     for (int i = 0; i < world->capacity; i++) world->bodies[i].in_use = 0;
     for (int i = 0; i < world->joint_capacity; i++) world->joints[i].in_use = 0;
+    for (int i = 0; i < world->vehicle_capacity; i++) world->vehicles[i].in_use = 0;
     world->body_count = 0;
     world->joint_count = 0;
+    world->vehicle_count = 0;
     world->manifolds.count = 0;
     world->previous.count = 0;
 }
@@ -527,6 +541,71 @@ f3_joint *f3_world_joint(f3_world *world, int index)
     if (index < 0 || index >= world->joint_capacity || !world->joints[index].in_use) return NULL;
     return &world->joints[index];
 }
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* vehicles (the solver is in f3d_vehicle.c)                                                                    */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+f3_vehicle *f3_world_create_vehicle(f3_world *world, const f3_vehicle_def *def)
+{
+    f3_body *c = def->chassis;
+    if (!c || !c->in_use || c->type != F3_DYNAMIC) return NULL;
+    if (def->wheel_count < 1 || def->wheel_count > F3_MAX_WHEELS) return NULL;
+    for (int i = 0; i < def->wheel_count; i++)
+        if (!(def->wheels[i].radius > 0.0f)) return NULL;
+    if (f3_len2(def->up) < 1e-12f) return NULL;
+    f3_vec3 up = f3_normalize(def->up);
+    f3_vec3 forward = f3_madd(def->forward, up, -f3_dot(def->forward, up));
+    if (f3_len2(forward) < 1e-12f) return NULL;
+    int slot = -1;
+    for (int i = 0; i < world->vehicle_capacity; i++)
+        if (!world->vehicles[i].in_use) { slot = i; break; }
+    if (slot < 0) return NULL;
+
+    f3_vehicle *v = &world->vehicles[slot];
+    memset(v, 0, sizeof *v);
+    v->chassis = c;
+    v->up = up;
+    v->forward = f3_normalize(forward);
+    v->wheel_count = def->wheel_count;
+    for (int i = 0; i < def->wheel_count; i++) {
+        const f3_wheel_def *wd = &def->wheels[i];
+        f3_wheel *w = &v->wheels[i];
+        w->position = wd->position;
+        w->radius = wd->radius;
+        w->rest_length = wd->rest_length;
+        w->stiffness = wd->stiffness;
+        w->damping = wd->damping;
+        w->friction = wd->friction;
+        w->cornering_stiffness = wd->cornering_stiffness;
+        w->inertia = wd->inertia;
+        w->suspension_length = f3_maxf(wd->rest_length, 0.0f);
+    }
+    v->user = def->user;
+    v->index = slot;
+    v->in_use = 1;
+    world->vehicle_count++;
+    f3_body_wake(c);
+    return v;
+}
+
+void f3_world_destroy_vehicle(f3_world *world, f3_vehicle *vehicle)
+{
+    if (!vehicle || !vehicle->in_use) return;
+    f3_body_wake(vehicle->chassis); /* it falls onto its chassis */
+    vehicle->in_use = 0;
+    world->vehicle_count--;
+}
+
+int f3_world_vehicle_capacity(const f3_world *world) { return world->vehicle_capacity; }
+
+f3_vehicle *f3_world_vehicle(f3_world *world, int index)
+{
+    if (index < 0 || index >= world->vehicle_capacity || !world->vehicles[index].in_use) return NULL;
+    return &world->vehicles[index];
+}
+
+static int vehicle_awake(const f3_vehicle *v) { return v->in_use && v->chassis->awake; }
 
 /* a joint between them that keeps them from colliding */
 static int joined(const f3_world *w, const f3_body *a, const f3_body *b)
@@ -715,6 +794,16 @@ static void build_islands(f3_world *w)
         int ra = find_root(w->parent, j->a->index), rb = find_root(w->parent, j->b->index);
         if (ra != rb) w->parent[ra] = rb;
     }
+    for (int i = 0; i < w->vehicle_capacity; i++) {
+        const f3_vehicle *v = &w->vehicles[i];
+        if (!v->in_use) continue;
+        for (int k = 0; k < v->wheel_count; k++) {
+            const f3_body *g = v->wheels[k].contact ? v->wheels[k].ground : NULL;
+            if (!g || g->type != F3_DYNAMIC) continue;
+            int ra = find_root(w->parent, v->chassis->index), rb = find_root(w->parent, g->index);
+            if (ra != rb) w->parent[ra] = rb;
+        }
+    }
     for (int i = 0; i < w->capacity; i++) {
         f3_body *b = &w->bodies[i];
         b->island = b->in_use ? find_root(w->parent, i) : -1;
@@ -741,6 +830,20 @@ static void wake_islands(f3_world *w)
         const f3_body *k = j->a->type == F3_KINEMATIC ? j->a : j->b->type == F3_KINEMATIC ? j->b : NULL;
         const f3_body *d = k == j->a ? j->b : j->a;
         if (k && d->type == F3_DYNAMIC && moving(k)) w->island_awake[d->island] = 2;
+    }
+    for (int i = 0; i < w->vehicle_capacity; i++) {
+        f3_vehicle *v = &w->vehicles[i];
+        if (!v->in_use) continue;
+        for (int k = 0; k < v->wheel_count; k++) {
+            f3_wheel *wh = &v->wheels[k];
+            float input[3] = { wh->steering, wh->drive_torque, wh->brake_torque };
+            if (memcmp(input, wh->last_input, sizeof input) && !w->island_awake[v->chassis->island])
+                w->island_awake[v->chassis->island] = 1; /* the inputs changed */
+            memcpy(wh->last_input, input, sizeof input);
+            if (wh->drive_torque != 0.0f) w->island_awake[v->chassis->island] = 2; /* driven: stays awake */
+            if (wh->contact && wh->ground->type == F3_KINEMATIC && moving(wh->ground))
+                w->island_awake[v->chassis->island] = 2;
+        }
     }
     for (int i = 0; i < w->capacity; i++) {
         f3_body *b = &w->bodies[i];
@@ -867,6 +970,12 @@ static void solve_joints(f3_world *w)
     }
 }
 
+static void solve_vehicles(f3_world *w, int use_bias)
+{
+    for (int i = 0; i < w->vehicle_capacity; i++)
+        if (vehicle_awake(&w->vehicles[i])) f3__vehicle_solve(&w->vehicles[i], use_bias);
+}
+
 /* what the velocities left of the joints' errors is taken out of the positions */
 static void correct_joints(f3_world *w)
 {
@@ -928,6 +1037,10 @@ static void substep(f3_world *w, float h)
         }
     }
 
+    /* the wheels look for the ground (a sleeping vehicle keeps what it stood on, for its island) */
+    for (int i = 0; i < w->vehicle_capacity; i++)
+        if (vehicle_awake(&w->vehicles[i])) f3__vehicle_sense(w, &w->vehicles[i]);
+
     /* 3. islands wake together */
     build_islands(w);
     wake_islands(w);
@@ -938,8 +1051,11 @@ static void substep(f3_world *w, float h)
         f3_joint *j = &w->joints[i];
         if (j->in_use && joint_awake(j)) f3__joint_prepare(j, joint_a(w, j), j->b, h);
     }
+    for (int i = 0; i < w->vehicle_capacity; i++)
+        if (vehicle_awake(&w->vehicles[i])) f3__vehicle_prepare(&w->vehicles[i], h, d);
     for (int it = 0; it < d->velocity_iterations; it++) {
         solve_joints(w);
+        solve_vehicles(w, 1);
         solve_contacts(w, 1);
     }
 
@@ -962,12 +1078,15 @@ static void substep(f3_world *w, float h)
     /* 6. relax: velocities without the position correction */
     for (int it = 0; it < d->relax_iterations; it++) {
         solve_joints(w);
+        solve_vehicles(w, 0);
         solve_contacts(w, 0);
     }
     for (int i = 0; i < w->joint_capacity; i++) {
         f3_joint *j = &w->joints[i];
         if (j->in_use && joint_awake(j)) f3__joint_finish(j);
     }
+    for (int i = 0; i < w->vehicle_capacity; i++)
+        if (vehicle_awake(&w->vehicles[i])) f3__vehicle_finish(&w->vehicles[i]);
 
     for (int i = 0; i < w->capacity; i++) {
         f3_body *b = &w->bodies[i];
@@ -981,6 +1100,11 @@ static void substep(f3_world *w, float h)
 
     /* 7. islands fall asleep together */
     sleep_islands(w);
+    for (int i = 0; i < w->vehicle_capacity; i++) {
+        f3_vehicle *v = &w->vehicles[i];
+        if (!v->in_use || v->chassis->awake) continue;
+        for (int k = 0; k < v->wheel_count; k++) v->wheels[k].spin = 0.0f;
+    }
 }
 
 static double seconds_now(void)
@@ -1007,6 +1131,7 @@ void f3_world_step(f3_world *world, float dt)
     for (int i = 0; i < world->capacity; i++)
         if (world->bodies[i].in_use && world->bodies[i].type == F3_DYNAMIC && world->bodies[i].awake) st->awake_bodies++;
     st->joints = world->joint_count;
+    st->vehicles = world->vehicle_count;
     st->pairs = world->pair_count;
     st->manifolds = world->manifolds.count;
     st->contacts = 0;

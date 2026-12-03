@@ -1,7 +1,7 @@
 /*
  * F3D tests: resting contacts, stacking, rolling and sliding against analytic results, restitution, momentum,
  * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
- * meshes, tunnelling, ray casts, sleeping, kinematic bodies, determinism, rotation locks and joints.
+ * meshes, tunnelling, ray casts, sleeping, kinematic bodies, determinism, rotation locks, joints and vehicles.
  */
 #include "f3d.h"
 
@@ -1032,6 +1032,288 @@ static void test_joint_islands(void)
     f3_world_destroy(w);
 }
 
+/* ---- vehicles --------------------------------------------------------------------------------------------- */
+
+#define CAR_MASS 1000.0f
+#define CAR_MU 0.7745967f /* sqrt(tyre 1.0 * ground 0.6) */
+
+/* a 1000 kg box car, 4 m long, on default wheels 2.8 m apart: 0 front left, 1 front right, 2 rear left, 3 rear right.
+   On flat ground at y = 0 its centre rests at 0.4 (radius) + 0.3 (rest length) - sag + 0.2 (the mounts' depth). */
+static f3_vehicle *add_car(f3_world *w, f3_vec3 p, f3_quat q)
+{
+    f3_body_def bd = f3_body_def_default();
+    bd.shape = f3_box(f3_v3(0.9f, 0.25f, 2.0f));
+    bd.density = CAR_MASS / (1.8f * 0.5f * 4.0f);
+    bd.position = p;
+    bd.orientation = q;
+    bd.linear_damping = bd.angular_damping = 0.0f;
+    f3_vehicle_def vd = f3_vehicle_def_default();
+    vd.chassis = f3_world_create_body(w, &bd);
+    vd.wheel_count = 4;
+    for (int i = 0; i < 4; i++) vd.wheels[i].position = f3_v3(i & 1 ? -0.8f : 0.8f, -0.2f, i < 2 ? 1.4f : -1.4f);
+    return f3_world_create_vehicle(w, &vd);
+}
+
+static float car_rest_y(const f3_vehicle *v)
+{
+    return 0.4f + 0.3f - CAR_MASS * 9.81f / 4.0f / v->wheels[0].stiffness + 0.2f;
+}
+
+/* rolling: every wheel's tyre surface moves with the ground, 4 wheels spinning up with the car */
+static void car_rolling(f3_vehicle *v, float speed)
+{
+    f3_vec3 fwd = f3_rotate(v->chassis->orientation, v->forward);
+    f3_body_set_velocity(v->chassis, f3_scale(fwd, speed), f3_v3_zero());
+    for (int i = 0; i < v->wheel_count; i++) v->wheels[i].spin = speed / v->wheels[i].radius;
+}
+
+/* the chassis bounces on 4 springs at sqrt(4 k / m), settles at its sag, sleeps, and wakes when driven */
+static void test_vehicle_suspension(void)
+{
+    f3_world *w = new_world();
+    ground(w);
+    f3_vehicle *v = add_car(w, f3_v3(0.0f, 0.88f, 0.0f), f3_q_identity());
+    CHECK(v != NULL, "the car should be created");
+    if (!v) return;
+    f3_body *c = v->chassis;
+    for (int i = 0; i < 4; i++) v->wheels[i].damping = 0.0f;
+    float rest = car_rest_y(v), k = v->wheels[0].stiffness;
+    crossing_counter cc = { 0 };
+    for (int s = 0; s < 240; s++) {
+        f3_world_step(w, DT);
+        count_crossing(&cc, c->position.y - rest, (float)(s + 1) * DT);
+    }
+    float expected = 2.0f * 3.14159265f / sqrtf(4.0f * k / CAR_MASS), period = mean_period(&cc);
+    CHECK(fabsf(period - expected) < 0.02f * expected, "bounce period %.4f s, expected %.4f", period, expected);
+
+    for (int i = 0; i < 4; i++) v->wheels[i].damping = 2500.0f;
+    run(w, 3.0f);
+    CHECK(fabsf(c->position.y - rest) < 0.002f, "the chassis rests at y %.4f, expected %.4f", c->position.y, rest);
+    float total = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        total += v->wheels[i].suspension_force;
+        f3_vec3 p;
+        f3_quat q;
+        f3_vehicle_wheel_transform(v, i, &p, &q);
+        CHECK(v->wheels[i].contact && fabsf(p.y - 0.4f) < 0.002f, "wheel %d centre at y %.4f, expected its radius", i, p.y);
+    }
+    CHECK(fabsf(total - CAR_MASS * 9.81f) < 0.005f * CAR_MASS * 9.81f, "the springs carry %.0f N, the car weighs %.0f",
+          total, CAR_MASS * 9.81f);
+    run(w, 2.0f);
+    CHECK(!c->awake, "a parked car should fall asleep");
+    v->wheels[2].drive_torque = 50.0f;
+    f3_world_step(w, DT);
+    CHECK(c->awake, "driving a wheel should wake the car");
+    v->wheels[2].drive_torque = 0.0f;
+    v->wheels[2].brake_torque = 100.0f;
+    run(w, 4.0f);
+    CHECK(!c->awake, "the car should fall asleep again");
+    v->wheels[0].steering = 0.3f;
+    f3_world_step(w, DT);
+    CHECK(c->awake, "steering should wake the car");
+    f3_world_destroy(w);
+}
+
+/* rear-wheel drive below the grip: a = 2 T / r / (m + 4 I / r^2), every wheel rolling */
+static void test_vehicle_drive(void)
+{
+    f3_world *w = new_world();
+    ground(w);
+    f3_vehicle *v = add_car(w, f3_v3(0.0f, 0.82f, 0.0f), f3_q_identity());
+    f3_body *c = v->chassis;
+    run(w, 1.0f);
+    const float torque = 600.0f, r = v->wheels[0].radius, inertia = v->wheels[0].inertia;
+    v->wheels[2].drive_torque = v->wheels[3].drive_torque = torque;
+    run(w, 2.0f);
+    float a = 2.0f * torque / r / (CAR_MASS + 4.0f * inertia / (r * r)), speed = f3_vehicle_speed(v);
+    CHECK(fabsf(speed - 2.0f * a) < 0.02f * 2.0f * a, "speed %.3f m/s after 2 s, expected %.3f", speed, 2.0f * a);
+    CHECK(c->position.z > 5.0f && fabsf(c->position.x) < 0.01f, "the car should drive straight along +z: (%.3f, %.3f)",
+          c->position.x, c->position.z);
+    for (int i = 0; i < 4; i++)
+        CHECK(fabsf(v->wheels[i].spin * r - speed) < 0.05f, "wheel %d should roll: surface %.3f m/s, car %.3f", i,
+              v->wheels[i].spin * r, speed);
+    float spin_up = -inertia * a / (r * r); /* a free wheel is spun up by the ground pulling back on it */
+    CHECK(v->wheels[2].longitudinal_force > 0.0f, "the ground should push the driven wheels forward (%.0f N)",
+          v->wheels[2].longitudinal_force);
+    CHECK(fabsf(v->wheels[0].longitudinal_force - spin_up) < 0.05f * -spin_up,
+          "a free wheel takes %.1f N to spin up, expected %.1f", v->wheels[0].longitudinal_force, spin_up);
+    CHECK(v->wheels[2].suspension_force > v->wheels[0].suspension_force, "accelerating moves weight to the rear");
+    f3_world_destroy(w);
+}
+
+/* locked wheels skid to a stop in v^2 / (2 mu g); too much torque spins the wheels instead of the car */
+static void test_vehicle_grip(void)
+{
+    f3_world *w = new_world();
+    ground(w);
+    f3_vehicle *v = add_car(w, f3_v3(0.0f, 0.82f, 0.0f), f3_q_identity());
+    f3_body *c = v->chassis;
+    run(w, 1.0f);
+    const float v0 = 15.0f;
+    car_rolling(v, v0);
+    for (int i = 0; i < 4; i++) v->wheels[i].brake_torque = 5000.0f;
+    float z0 = c->position.z;
+    int steps = 0, locked = 1;
+    while (f3_vehicle_speed(v) > 0.001f && steps < 600) {
+        f3_world_step(w, DT);
+        if (++steps == 30)
+            for (int i = 0; i < 4; i++) locked &= fabsf(v->wheels[i].spin) < 0.01f;
+    }
+    float expected = v0 * v0 / (2.0f * CAR_MU * 9.81f), distance = c->position.z - z0;
+    CHECK(locked, "a 5000 N m brake should lock the wheels");
+    CHECK(fabsf(distance - expected) < 0.03f * expected, "skidded %.2f m, expected %.2f", distance, expected);
+
+    for (int i = 0; i < 4; i++) v->wheels[i].brake_torque = 0.0f;
+    v->wheels[2].drive_torque = v->wheels[3].drive_torque = 3000.0f;
+    run(w, 0.5f);
+    float speed = f3_vehicle_speed(v), surface = v->wheels[2].spin * v->wheels[2].radius;
+    CHECK(surface > speed + 1.0f, "3000 N m should spin the rear wheels: surface %.2f m/s, car %.2f", surface, speed);
+    CHECK(v->wheels[2].longitudinal_slip > 1.0f, "a spinning wheel reports its slip (%.2f m/s)", v->wheels[2].longitudinal_slip);
+    CHECK(speed < 0.5f * CAR_MU * 9.81f, "the car cannot accelerate faster than its grip: %.2f m/s in 0.5 s", speed);
+    f3_world_destroy(w);
+}
+
+/* with Ackermann steering for a 10 m radius the car turns at speed / 10 rad/s; too fast, it slides */
+static void test_vehicle_cornering(void)
+{
+    f3_world *w = new_world();
+    ground(w);
+    f3_vehicle *v = add_car(w, f3_v3(0.0f, 0.82f, 0.0f), f3_q_identity());
+    f3_body *c = v->chassis;
+    run(w, 1.0f);
+    const float radius = 10.0f, base = 2.8f, track = 1.6f;
+    v->wheels[0].steering = atanf(base / (radius - 0.5f * track)); /* left turn: the left wheel is inside */
+    v->wheels[1].steering = atanf(base / (radius + 0.5f * track));
+    car_rolling(v, 4.0f);
+    run(w, 1.5f);
+    float speed = f3_vehicle_speed(v), yaw = c->angular_velocity.y;
+    CHECK(fabsf(yaw / speed - 1.0f / radius) < 0.03f / radius, "turning at %.4f rad/s at %.3f m/s: radius %.2f m, expected %.1f",
+          yaw, speed, speed / yaw, radius);
+    CHECK(c->position.x > 0.5f, "a left turn heads towards +x (the left): x %.3f", c->position.x);
+    for (int i = 0; i < 4; i++)
+        CHECK(v->wheels[i].lateral_force > 0.0f, "every tyre should push the car to the left: wheel %d %.0f N", i,
+              v->wheels[i].lateral_force);
+
+    car_rolling(v, 20.0f);
+    float most = 0.0f;
+    for (int s = 0; s < 60; s++) {
+        f3_vec3 before = c->linear_velocity;
+        f3_world_step(w, DT);
+        f3_vec3 change = f3_scale(f3_sub(c->linear_velocity, before), 1.0f / DT);
+        float horizontal = sqrtf(change.x * change.x + change.z * change.z);
+        if (s > 2 && horizontal > most) most = horizontal;
+    }
+    CHECK(most < 1.03f * CAR_MU * 9.81f, "at 20 m/s the tyres cannot turn the car harder than their grip: %.2f m/s^2 (%.2f)",
+          most, CAR_MU * 9.81f);
+    CHECK(fabsf(v->wheels[0].lateral_slip) > 0.5f, "the sliding front reports its slip (%.2f m/s)", v->wheels[0].lateral_slip);
+    f3_world_destroy(w);
+}
+
+/* braked, the car holds on a 20 degree mesh slope; released, it rolls down at g sin / (1 + 4 I / (m r^2)) */
+static void test_vehicle_slope(void)
+{
+    f3_world *w = new_world();
+    const float slope = 20.0f * DEG;
+    f3_mesh *mesh = plane_mesh(10, 40.0f, slope);
+    add(w, F3_STATIC, f3_mesh_shape(mesh), f3_v3_zero(), f3_q_identity());
+    f3_quat q = f3_q_mul(f3_q_axis_angle(f3_v3(0, 0, 1), -slope), f3_q_axis_angle(f3_v3(0, 1, 0), 90.0f * DEG));
+    f3_vehicle *v = add_car(w, f3_v3(0.85f * sinf(slope), 0.85f * cosf(slope), 0.0f), q);
+    f3_body *c = v->chassis;
+    for (int i = 0; i < 4; i++) v->wheels[i].brake_torque = 3000.0f;
+    run(w, 1.5f);
+    f3_vec3 p0 = c->position;
+    run(w, 2.0f);
+    float moved = f3_len(f3_sub(c->position, p0));
+    CHECK(moved < 0.02f, "a braked car should hold on 20 degrees: moved %.4f m", moved);
+    for (int i = 0; i < 4; i++) v->wheels[i].brake_torque = 0.0f;
+    float r = v->wheels[0].radius, s0 = f3_vehicle_speed(v);
+    run(w, 1.0f);
+    float a = 9.81f * sinf(slope) / (1.0f + 4.0f * v->wheels[0].inertia / (CAR_MASS * r * r));
+    float speed = f3_vehicle_speed(v) - s0;
+    CHECK(fabsf(speed - a) < 0.03f * a, "rolled down to %.3f m/s in 1 s, expected %.3f", speed, a);
+    f3_world_destroy(w);
+    f3_mesh_destroy(mesh);
+}
+
+/* over a bumpy mesh, steering: the car stays on its wheels and its numbers stay finite */
+static void test_vehicle_terrain(void)
+{
+    f3_world *w = new_world();
+    f3_mesh *mesh = terrain_mesh(40, 60.0f);
+    add(w, F3_STATIC, f3_mesh_shape(mesh), f3_v3_zero(), f3_q_identity());
+    f3_vehicle *v = add_car(w, f3_v3(0.0f, terrain_height(0.0f, 0.0f) + 1.2f, 0.0f), f3_q_identity());
+    f3_body *c = v->chassis;
+    v->wheels[2].drive_torque = v->wheels[3].drive_torque = 400.0f;
+    int ok = 1, grounded = 0;
+    for (int s = 0; s < 360; s++) {
+        v->wheels[0].steering = v->wheels[1].steering = 0.25f * sinf((float)s * DT * 1.5f);
+        f3_world_step(w, DT);
+        ok &= finite3(c->position) && finite3(c->linear_velocity) && finite3(c->angular_velocity);
+        for (int i = 0; i < 4; i++) grounded += v->wheels[i].contact;
+    }
+    CHECK(ok, "the car's state should stay finite");
+    CHECK(axis_y(c).y > 0.7f, "the car should stay on its wheels: up.y %.3f", axis_y(c).y);
+    CHECK(grounded > 360 * 4 * 6 / 10, "the wheels should touch the terrain most of the time (%d of %d)", grounded, 360 * 4);
+    CHECK(f3_len(f3_v3(c->position.x, 0.0f, c->position.z)) > 10.0f, "the car should have driven away: (%.2f, %.2f)",
+          c->position.x, c->position.z);
+    f3_world_destroy(w);
+    f3_mesh_destroy(mesh);
+}
+
+/* a car parked on a dynamic platform sleeps with it, falls when it is destroyed; validation and destroying */
+static void test_vehicle_world(void)
+{
+    f3_world *w = new_world();
+    f3_body *floor = ground(w);
+    f3_body *deck = add(w, F3_DYNAMIC, f3_box(f3_v3(2.0f, 0.25f, 3.0f)), f3_v3(0.0f, 0.25f, 0.0f), f3_q_identity());
+    f3_vehicle *v = add_car(w, f3_v3(0.0f, 0.5f + 0.82f, 0.0f), f3_q_identity());
+    f3_body *c = v->chassis;
+    run(w, 4.0f);
+    CHECK(v->wheels[0].ground == deck && v->wheels[3].ground == deck, "the car should stand on the platform");
+    CHECK(!c->awake && !deck->awake, "car and platform should sleep together");
+    f3_body_apply_impulse(deck, f3_v3(100.0f, 0.0f, 0.0f), deck->position);
+    f3_world_step(w, DT);
+    CHECK(c->awake, "pushing the platform should wake the car on it");
+    run(w, 3.0f);
+    f3_world_destroy_body(w, deck);
+    CHECK(!v->wheels[0].contact && v->wheels[0].ground == NULL, "no wheel should stand on a destroyed body");
+    run(w, 2.0f);
+    CHECK(v->wheels[0].ground == floor && fabsf(c->position.y - car_rest_y(v)) < 0.01f,
+          "the car should land on the floor: y %.3f", c->position.y);
+    CHECK(f3_world_get_stats(w).vehicles == 1, "%d vehicles, expected 1", f3_world_get_stats(w).vehicles);
+    int index = v->index;
+    f3_world_destroy_body(w, c);
+    CHECK(f3_world_vehicle(w, index) == NULL, "destroying the chassis should destroy the vehicle");
+
+    f3_world_def wd = f3_world_def_default();
+    wd.max_vehicles = 1;
+    f3_world *small = f3_world_create(&wd);
+    f3_body *box = add(small, F3_DYNAMIC, f3_box(f3_v3(1, 0.3f, 2)), f3_v3_zero(), f3_q_identity());
+    f3_body *wall = add(small, F3_STATIC, f3_box(f3_v3(1, 1, 1)), f3_v3(5, 0, 0), f3_q_identity());
+    f3_vehicle_def vd = f3_vehicle_def_default();
+    vd.wheel_count = 4;
+    vd.chassis = wall;
+    CHECK(f3_world_create_vehicle(small, &vd) == NULL, "a static chassis is invalid");
+    vd.chassis = box;
+    vd.wheel_count = 0;
+    CHECK(f3_world_create_vehicle(small, &vd) == NULL, "a vehicle needs wheels");
+    vd.wheel_count = F3_MAX_WHEELS + 1;
+    CHECK(f3_world_create_vehicle(small, &vd) == NULL, "too many wheels");
+    vd.wheel_count = 4;
+    vd.wheels[3].radius = 0.0f;
+    CHECK(f3_world_create_vehicle(small, &vd) == NULL, "a wheel with no radius is invalid");
+    vd.wheels[3].radius = 0.4f;
+    vd.forward = f3_v3(0, 2, 0);
+    CHECK(f3_world_create_vehicle(small, &vd) == NULL, "forward cannot be along up");
+    vd.forward = f3_v3(1, 1, 0);
+    f3_vehicle *ok = f3_world_create_vehicle(small, &vd);
+    CHECK(ok && fabsf(f3_dot(ok->forward, ok->up)) < 1e-6f && fabsf(f3_len(ok->forward) - 1.0f) < 1e-6f,
+          "forward should be made perpendicular to up and unit length");
+    CHECK(f3_world_create_vehicle(small, &vd) == NULL, "a full world should refuse a vehicle");
+    f3_world_destroy(small);
+    f3_world_destroy(w);
+}
+
 int main(void)
 {
     struct { const char *name; void (*run)(void); } tests[] = {
@@ -1067,6 +1349,13 @@ int main(void)
         { "rope and rod", test_rope_and_rod },
         { "jointed bodies do not collide", test_collide_connected },
         { "joint islands, destroying a link", test_joint_islands },
+        { "vehicle suspension: bounce, sag, sleep", test_vehicle_suspension },
+        { "vehicle drive: acceleration and rolling", test_vehicle_drive },
+        { "vehicle grip: skid distance, wheelspin", test_vehicle_grip },
+        { "vehicle cornering radius and sliding", test_vehicle_cornering },
+        { "vehicle on a slope: brake hold, roll", test_vehicle_slope },
+        { "vehicle over a terrain mesh", test_vehicle_terrain },
+        { "vehicle on a platform, validation", test_vehicle_world },
     };
     int count = (int)(sizeof tests / sizeof tests[0]);
     for (int i = 0; i < count; i++) {
