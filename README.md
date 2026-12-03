@@ -1,0 +1,224 @@
+# F3D
+
+**A small rigid body physics engine in C99** by [PapaiArt](https://github.com/Papaiart).
+
+![A rain of spheres, boxes and capsules over a terrain mesh, a heavy ball breaking through a pyramid of boxes, a
+ramp with four balls and a tower of planks](docs/images/hero.png)
+
+*A rain of 40 bodies over a terrain mesh while a heavy ball goes through the pyramid, drawn by the
+[R3D](https://github.com/Papaiart/r3d) software renderer at 480 x 270 (shown at 2x). With all 92 bodies in the
+scene a physics step takes 0.66 ms on average on one core of a desktop CPU. Rendered by `f3d_demo --readme`
+([demo/main.c](demo/main.c)).*
+
+F3D simulates spheres, capsules and boxes that fall, roll, slide, stack and bounce, against each other and
+against triangle meshes. It needs only the C standard library, keeps no global state, and the same scene stepped
+the same way gives the same result bit for bit. It draws nothing: read each body's position and orientation and
+draw it with whatever renderer you use.
+
+## Features
+
+- Shapes: **sphere**, **capsule**, **box** and **triangle mesh** (static or kinematic, with a bounding volume
+  hierarchy; one-sided, so nothing gets stuck behind it)
+- Contacts for every pair of sphere, capsule and box, and for each of them against a mesh, in manifolds of up to
+  4 points: boxes stand flat on boxes and on triangles, capsules lie flat
+- A sequential impulse solver with warm starting, a circular friction cone, restitution and rolling resistance
+- Stable stacks: the push-out of overlapping bodies is taken back out of their velocities after it moved them
+- Speculative contacts as far out as a body can move in one substep, so fast bodies do not go through thin walls
+- Substeps, a sweep and prune broad phase, and islands that fall asleep and wake up together
+- Static, kinematic and dynamic bodies; forces, impulses and ray casts
+- A mesh takes positions with any stride and 16- or 32-bit indices, so a renderer's vertex array goes in as it is
+
+| Contact points while the pyramid falls (red touching, yellow speculative) | Six seconds later: the bodies that sleep are darker |
+|---|---|
+| ![Boxes of a broken pyramid in the air, with their contact points marked](docs/images/contacts.png) | ![The whole scene from above, everything at rest](docs/images/sleep.png) |
+
+## Getting started
+
+The sources can be dropped into any project: add the three `.c` files and include `f3d.h`. CMake is there for
+convenience:
+
+```bash
+cmake -S . -B build
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+build/Release/f3d_demo.exe            # Windows; needs R3D next to this folder (R3D_ROOT)
+```
+
+As a git submodule of your project:
+
+```cmake
+add_subdirectory(f3d)
+target_link_libraries(my_game PRIVATE f3d::f3d)
+```
+
+| Files | What they are |
+|---|---|
+| `f3d.h` | The API: shapes, bodies, the world, contacts, ray casts |
+| `f3d_math.h` | Vectors, quaternions and 3x3 matrices, all `static inline` |
+| `f3d_world.c` | Bodies, the step (broad phase, solver, integration, sleeping) and ray casts |
+| `f3d_collide.c` | The narrow phase: contact manifolds for every pair of shapes |
+| `f3d_mesh.c` | Triangle meshes and their bounding volume hierarchy (`f3d_internal.h` is private to the engine) |
+| `demo/main.c` | The Windows demo in the pictures, drawn with R3D |
+| `tests/test_f3d.c` | The tests, run by `ctest` |
+
+## Simulating
+
+```c
+f3_world_def wd = f3_world_def_default();          /* gravity -9.81 Y, 2 substeps, 8 + 3 iterations */
+f3_world *world = f3_world_create(&wd);
+
+f3_body_def bd = f3_body_def_default();            /* dynamic, density 1000, friction 0.6 */
+bd.type = F3_STATIC;
+bd.shape = f3_box(f3_v3(20, 0.5f, 20));            /* half extents */
+bd.position = f3_v3(0, -0.5f, 0);
+f3_world_create_body(world, &bd);
+
+bd.type = F3_DYNAMIC;
+bd.shape = f3_capsule(0.3f, 0.5f);                 /* radius, half the length of the core */
+bd.position = f3_v3(0, 5, 0);
+bd.orientation = f3_q_axis_angle(f3_v3(0, 0, 1), 1.0f);
+f3_body *body = f3_world_create_body(world, &bd);
+
+/* each frame, in fixed steps */
+f3_world_step(world, 1.0f / 60.0f);
+draw_capsule(body->position, body->orientation);
+```
+
+Units are metres, kilograms and seconds, Y is up, and the world is right-handed. A body's fields can be read at
+any time; change them through `f3_body_set_transform`, `f3_body_set_velocity`, `f3_body_apply_force` and
+`f3_body_apply_impulse`, which also wake it up.
+
+## Shapes and bodies
+
+| Shape | Made with | Notes |
+|---|---|---|
+| Sphere | `f3_sphere(radius)` | |
+| Capsule | `f3_capsule(radius, half_height)` | The core segment runs along local Y, the caps add the radius at each end |
+| Box | `f3_box(half_extents)` | |
+| Mesh | `f3_mesh_shape(mesh)` | Static or kinematic bodies only; the mesh is shared and must outlive them |
+
+| Body type | Moves | Pushed by contacts |
+|---|---|---|
+| `F3_STATIC` | Never | No |
+| `F3_KINEMATIC` | By its velocity, which you set | No: it pushes dynamic bodies and carries them on top by friction |
+| `F3_DYNAMIC` | By gravity, forces and contacts | Yes |
+
+Mass and inertia come from the shape and `density`. Two bodies in contact use the geometric mean of their
+frictions and the larger of their restitutions and rolling resistances. Bodies are kept in an array of
+`max_bodies` made with the world, so a body's address stays the same until it is destroyed.
+
+## Meshes
+
+```c
+/* straight out of an R3D mesh: positions every sizeof(r3_vertex) bytes, 16-bit indices */
+f3_mesh *mesh = f3_mesh_create(&vertices[0].position.x, sizeof(r3_vertex), vertex_count,
+                               indices, 2, triangle_count);
+f3_body_def bd = f3_body_def_default();
+bd.type = F3_STATIC;
+bd.shape = f3_mesh_shape(mesh);
+f3_world_create_body(world, &bd);
+/* ... */
+f3_mesh_destroy(mesh);                              /* after the bodies that use it */
+```
+
+The triangles are copied and sorted into a bounding volume hierarchy (median splits, up to 4 triangles a leaf).
+Front faces are counter-clockwise, and a triangle only pushes towards its front: a body that ends up behind it is
+let through instead of being shot out of the far side. Points shared by neighbouring triangles (the same contact
+found on both sides of an edge) are kept once.
+
+## How contacts are found
+
+- **Sphere and capsule** are a core segment (a point, for a sphere) with a radius. Two of them touch where their
+  cores come closest; two capsules side by side touch at both ends of their overlap.
+- **A sphere or capsule against a box or a triangle**: the distance from a point of the core to a convex shape is
+  a convex function along the core, so a golden-section search finds the closest points. A capsule's two ends are
+  added as points of their own when they touch too, so it lies flat. A core already inside a box comes out along
+  the axis of least penetration.
+- **A box against a box or a triangle**: the separating axis test over the face normals and the cross products of
+  the edges. Faces are preferred over edges unless an edge is clearly better, so resting contacts do not flicker.
+  The most anti-parallel face of the other shape is clipped against the side planes of the reference face, and
+  more than 4 points are cut down to the 4 that span the largest area, the deepest first.
+- Contacts are looked for `contact_margin` (2 cm) further out than touching, plus as far as the bodies can move in
+  one substep. Such a speculative contact lets the bodies close the gap and no more, so a ball at 150 m/s stops on
+  a 10 cm thick box.
+
+`f3_world_manifolds` gives the contacts of the last step: the bodies, the normal (from the first body to the
+second), the points, their depth and the impulses the solver found.
+
+## The solver
+
+Each substep integrates gravity and forces, finds the contacts, matches them to the last step's (by their
+position on each body) and starts from the impulses found then, solves the velocities (`velocity_iterations`
+passes, with the push-out bias), moves the bodies, and runs `relax_iterations` more passes without the bias. The
+bias pushes overlapping bodies apart; the relax passes take that speed back out again, so a stack does not jitter
+from its own corrections. Bounces happen above `restitution_threshold` (1 m/s) only.
+
+| `f3_world_def` | Default | |
+|---|---|---|
+| `substeps` | 2 | Steps of `dt / substeps` per `f3_world_step` |
+| `velocity_iterations`, `relax_iterations` | 8, 3 | Solver passes per substep |
+| `contact_margin` | 0.02 | Speculative distance, metres |
+| `baumgarte`, `linear_slop`, `max_correction_velocity` | 0.2, 0.005, 3 | Push-out: fraction per step, allowed overlap, top speed |
+| `sleep_linear`, `sleep_angular`, `time_to_sleep` | 0.05, 0.08, 0.5 | Slower than this for this long and an island sleeps |
+
+## Sleeping
+
+Bodies in contact form islands. An island falls asleep when every body in it has been slower than the sleep
+thresholds for `time_to_sleep` seconds; a sleeping body costs nothing until something awake touches it, a moving
+kinematic body carries it, or its support is destroyed, and then its whole island wakes up. `can_sleep = 0` keeps
+a body (and its island) awake.
+
+## Ray casts
+
+```c
+f3_raycast_hit hit;
+if (f3_world_raycast(world, eye, direction, 100.0f, NULL, &hit))
+    pick(hit.body, hit.point, hit.normal, hit.distance);   /* hit.triangle for a mesh */
+```
+
+Rays test the bodies' bounds first, then the shape: spheres, capsules (cylinder and caps) and boxes exactly,
+meshes through their hierarchy. `f3_body_raycast` tests a single body. The demo picks bodies up this way.
+
+## Demo
+
+`f3d_demo` is a Win32 program drawn with R3D: a 64 x 64 terrain mesh with hills, walls, a ramp, steps, a pyramid,
+a tower of planks, capsules and a kinematic paddle sweeping through the middle.
+
+| Key | Action |
+|---|---|
+| Left mouse | Pick up and drag a body (the wheel moves it nearer or further) |
+| Right mouse + W A S D, Q E | Fly (hold Shift to go faster) |
+| Space | Shoot a heavy ball |
+| 1 / 2 / 3 | Drop a sphere / box / capsule |
+| 4 / 5 | A rain of 40 bodies / a pyramid |
+| R / P | Reset / pause |
+| C / Z / H | Contact points / sleeping bodies darker / shadows |
+| F1, Esc | Panel, quit |
+
+`f3d_demo --capture` steps the scene without a window and writes the physics timings to `capture.txt`;
+`f3d_demo --readme` renders the pictures above.
+
+## Tests
+
+`ctest` runs one program of 19 tests. Where physics has a formula, the engine is held to it: a sphere rolls
+down a mesh ramp at 5/7 g sin θ, a box slides at g (sin θ - μ cos θ) and stays put when μ > tan θ, a ball bounces
+back to e² of its height, equal masses swap velocities in an elastic collision with the momentum kept, rolling
+resistance stops a ball where it should. The others check resting heights on boxes and across the seams of a
+mesh, a stack of 8 boxes that stands and sleeps, capsules across capsules and on boxes, a tilted box landing on a
+face, 60 mixed bodies on a terrain mesh, bodies at 150 m/s against a thin box and a mesh, ray casts on every
+shape, sleeping and waking, a kinematic platform, and that two runs of the same scene give the same bits.
+
+## Limits
+
+No mesh against mesh (meshes are static or kinematic), one shape per body (no compounds), no joints, and nothing
+continuous for fast rotation beyond the speculative margin.
+
+## License and credit
+
+F3D is free to use in any project, commercial or not, under the [BSD 2-Clause License](LICENSE). The one thing it
+asks in return is credit: keep the copyright notice with the source, and when you ship a program built with F3D,
+include this notice in its documentation, credits or other materials that come with it:
+
+```
+F3D physics engine - Copyright (c) 2026 PapaiArt
+```

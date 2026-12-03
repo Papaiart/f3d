@@ -1,0 +1,1001 @@
+/*
+ * F3D demo - the physics engine in a Win32 window, drawn by the R3D software renderer.
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ *
+ *   - a terrain triangle mesh (the same vertices go to R3D for drawing and to F3D as a collision mesh)
+ *   - spheres, boxes and capsules; a box pyramid, a tower, a ramp, steps and walls
+ *   - a kinematic paddle sweeping through the middle
+ *   - stencil shadows from the sun, sleeping bodies shown darker, contact points on request
+ *
+ * Controls: left mouse drag a body, right mouse + WASD/QE fly, wheel moves a held body nearer or further,
+ * Space shoot a ball, 1/2/3 drop a sphere/box/capsule, 4 rain, 5 pyramid, R reset, P pause, C contacts,
+ * Z sleeping tint, H shadows, F1 panel, Esc quit.
+ */
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <dwmapi.h>
+
+#include "f3d.h"
+#include "r3d.h"
+#include "r3d_ui.h"
+#include "r3d_bmp.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PI 3.14159265f
+#define MAX_BODIES 800
+#define WORLD_HALF 30.0f
+#define FIXED_DT (1.0f / 60.0f)
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* textures                                                                                                     */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+#define COLOR_COUNT 7
+static const int palette[COLOR_COUNT][3] = { { 230, 90, 70 }, { 240, 180, 60 }, { 90, 190, 110 }, { 80, 150, 230 },
+                                             { 170, 110, 220 }, { 220, 220, 225 }, { 120, 120, 130 } };
+enum { GREY = 6 };
+
+/* 16 x 16 two-tone checker per colour: bright (awake), dark (asleep), white-hot (held) */
+static uint16_t checker_texels[COLOR_COUNT][3][16 * 16];
+static r3_texture checker[COLOR_COUNT][3];
+
+static uint16_t ground_texels[R3_MIP_TEXELS(6, 6)];
+static r3_texture ground_texture;
+
+static uint32_t noise_state = 7;
+static int noise(void) { noise_state = noise_state * 1103515245u + 12345u; return (int)((noise_state >> 16) & 255); }
+static float frand(float lo, float hi) { return lo + (hi - lo) * (float)noise() / 255.0f; }
+
+static void make_textures(void)
+{
+    for (int c = 0; c < COLOR_COUNT; c++)
+        for (int v = 0; v < 3; v++) {
+            for (int y = 0; y < 16; y++)
+                for (int x = 0; x < 16; x++) {
+                    int odd = ((x / 8) + (y / 8)) & 1;
+                    float k = odd ? 0.78f : 1.0f;
+                    if (v == 1) k *= 0.45f;
+                    int r = (int)(palette[c][0] * k), g = (int)(palette[c][1] * k), b = (int)(palette[c][2] * k);
+                    if (v == 2) { r = (r + 255 * 2) / 3; g = (g + 255 * 2) / 3; b = (b + 200) / 2; }
+                    checker_texels[c][v][y * 16 + x] = r3_rgb565(r, g, b);
+                }
+            r3_texture *t = &checker[c][v];
+            t->texels = checker_texels[c][v];
+            t->width_bits = t->height_bits = 4;
+            t->alpha = NULL;
+            t->mip_levels = 0;
+        }
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) {
+            int grain = noise() & 31, line = (x % 16) == 0 || (y % 16) == 0;
+            ground_texels[y * 64 + x] = line ? r3_rgb565(70 + grain, 105 + grain, 60) : r3_rgb565(95 + grain, 140 + grain, 70 + grain / 2);
+        }
+    r3_texture_build_mips(&ground_texture, ground_texels, NULL, 6, 6, 0);
+}
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* render meshes for the shapes, made once per size                                                             */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+typedef struct {
+    f3_shape shape;
+    r3_vertex *vertices;
+    uint16_t *indices;
+    int32_t *adjacency;
+    r3_mesh mesh;
+} shape_mesh;
+
+#define MAX_SHAPE_MESHES 64
+static shape_mesh shape_meshes[MAX_SHAPE_MESHES];
+static int shape_mesh_count;
+
+static int same_shape(const f3_shape *a, const f3_shape *b)
+{
+    return a->type == b->type && a->radius == b->radius && a->half_height == b->half_height &&
+           a->half_extents.x == b->half_extents.x && a->half_extents.y == b->half_extents.y &&
+           a->half_extents.z == b->half_extents.z;
+}
+
+/* triangles of a convex mesh around the origin, turned to face outwards, with slivers dropped */
+static int add_triangle(shape_mesh *s, int *count, int a, int b, int c)
+{
+    r3_vec3 pa = s->vertices[a].position, pb = s->vertices[b].position, pc = s->vertices[c].position;
+    f3_vec3 e1 = f3_v3(pb.x - pa.x, pb.y - pa.y, pb.z - pa.z), e2 = f3_v3(pc.x - pa.x, pc.y - pa.y, pc.z - pa.z);
+    f3_vec3 n = f3_cross(e1, e2);
+    if (f3_len2(n) < 1e-12f) return 0;
+    f3_vec3 centre = f3_v3((pa.x + pb.x + pc.x) / 3, (pa.y + pb.y + pc.y) / 3, (pa.z + pb.z + pc.z) / 3);
+    uint16_t *o = &s->indices[*count * 3];
+    o[0] = (uint16_t)a;
+    if (f3_dot(n, centre) >= 0.0f) { o[1] = (uint16_t)b; o[2] = (uint16_t)c; }
+    else { o[1] = (uint16_t)c; o[2] = (uint16_t)b; }
+    (*count)++;
+    return 1;
+}
+
+/* sphere and capsule: rings from the top pole to the bottom one; a capsule repeats the equator ring, once
+   at +half_height and once at -half_height, so the band between them is its cylinder */
+static void build_round(shape_mesh *s)
+{
+    const int slices = 16, stacks = 10;
+    int capsule = s->shape.type == F3_SHAPE_CAPSULE;
+    float r = s->shape.radius, hh = capsule ? s->shape.half_height : 0.0f;
+    int rings = stacks + 1 + capsule;
+    s->vertices = (r3_vertex *)calloc((size_t)(rings * (slices + 1)), sizeof *s->vertices);
+    s->indices = (uint16_t *)malloc(sizeof(uint16_t) * 6 * (size_t)((rings - 1) * slices));
+    for (int k = 0; k < rings; k++) {
+        int stack = capsule && k > stacks / 2 ? k - 1 : k;
+        float theta = PI * (float)stack / (float)stacks;
+        float offset = capsule ? (k <= stacks / 2 ? hh : -hh) : 0.0f;
+        for (int j = 0; j <= slices; j++) {
+            float phi = 2.0f * PI * (float)j / (float)slices;
+            r3_vertex *v = &s->vertices[k * (slices + 1) + j];
+            r3_vec3 n = r3_vec3_make(sinf(theta) * cosf(phi), cosf(theta), sinf(theta) * sinf(phi));
+            v->normal = n;
+            v->position = r3_vec3_make(n.x * r, n.y * r + offset, n.z * r);
+            v->u = (float)j / (float)slices * 4.0f;
+            v->v = (float)k / (float)(rings - 1) * 2.0f;
+        }
+    }
+    int count = 0;
+    for (int k = 0; k < rings - 1; k++)
+        for (int j = 0; j < slices; j++) {
+            int a = k * (slices + 1) + j, b = a + 1, c = a + slices + 1, d = c + 1;
+            add_triangle(s, &count, a, b, d);
+            add_triangle(s, &count, a, d, c);
+        }
+    s->mesh.vertex_count = rings * (slices + 1);
+    s->mesh.triangle_count = count;
+}
+
+static void build_box(shape_mesh *s)
+{
+    static const float normals[6][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
+    static const float tangents[6][3] = { { 0, 0, -1 }, { 0, 0, 1 }, { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 }, { -1, 0, 0 } };
+    static const float corners[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+    f3_vec3 h = s->shape.half_extents;
+    s->vertices = (r3_vertex *)calloc(24, sizeof *s->vertices);
+    s->indices = (uint16_t *)malloc(sizeof(uint16_t) * 36);
+    int count = 0;
+    for (int f = 0; f < 6; f++) {
+        f3_vec3 n = f3_v3(normals[f][0], normals[f][1], normals[f][2]), t = f3_v3(tangents[f][0], tangents[f][1], tangents[f][2]);
+        f3_vec3 b = f3_cross(n, t);
+        for (int k = 0; k < 4; k++) {
+            r3_vertex *v = &s->vertices[f * 4 + k];
+            float cu = corners[k][0], cv = corners[k][1];
+            f3_vec3 p = f3_mul(f3_add(n, f3_add(f3_scale(t, cu), f3_scale(b, cv))), h);
+            v->position = r3_vec3_make(p.x, p.y, p.z);
+            v->normal = r3_vec3_make(n.x, n.y, n.z);
+            /* one checker square per 0.25 m */
+            float su = fabsf(f3_dot(t, h)), sv = fabsf(f3_dot(b, h));
+            v->u = (cu + 1.0f) * su * 2.0f;
+            v->v = (1.0f - cv) * sv * 2.0f;
+        }
+        add_triangle(s, &count, f * 4, f * 4 + 1, f * 4 + 2);
+        add_triangle(s, &count, f * 4, f * 4 + 2, f * 4 + 3);
+    }
+    s->mesh.vertex_count = 24;
+    s->mesh.triangle_count = count;
+}
+
+static const r3_mesh *mesh_for(const f3_shape *shape)
+{
+    for (int i = 0; i < shape_mesh_count; i++)
+        if (same_shape(&shape_meshes[i].shape, shape)) return &shape_meshes[i].mesh;
+    if (shape_mesh_count == MAX_SHAPE_MESHES) return NULL;
+    shape_mesh *s = &shape_meshes[shape_mesh_count++];
+    memset(s, 0, sizeof *s);
+    s->shape = *shape;
+    if (shape->type == F3_SHAPE_BOX) build_box(s);
+    else build_round(s);
+    s->mesh.vertices = s->vertices;
+    s->mesh.indices = s->indices;
+    s->adjacency = (int32_t *)malloc(sizeof(int32_t) * 3 * (size_t)s->mesh.triangle_count);
+    r3_mesh_build_adjacency(&s->mesh, s->adjacency);
+    return &s->mesh;
+}
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* the terrain: one vertex array for drawing and for collision                                                  */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+#define TERRAIN_CELLS 64
+#define TERRAIN_SIZE (2.0f * WORLD_HALF)
+
+static r3_vertex terrain_vertices[(TERRAIN_CELLS + 1) * (TERRAIN_CELLS + 1)];
+static uint16_t terrain_indices[TERRAIN_CELLS * TERRAIN_CELLS * 6];
+static r3_mesh terrain_render;
+static f3_mesh *terrain_collision;
+
+static float smoothstep(float a, float b, float x)
+{
+    float t = f3_clampf((x - a) / (b - a), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+/* flat in the middle, hills and valleys around it, rising towards the walls */
+static float terrain_height(float x, float z)
+{
+    float r = sqrtf(x * x + z * z);
+    float hills = 1.4f * sinf(x * 0.23f + 0.5f) * cosf(z * 0.19f) + 0.7f * sinf(x * 0.47f + z * 0.33f) + 0.35f * cosf(x * 0.9f - z * 0.8f);
+    return smoothstep(10.0f, 20.0f, r) * (hills + 1.2f) + smoothstep(22.0f, 30.0f, f3_maxf(fabsf(x), fabsf(z))) * 2.5f;
+}
+
+static void make_terrain(void)
+{
+    const int n = TERRAIN_CELLS + 1;
+    for (int z = 0; z < n; z++)
+        for (int x = 0; x < n; x++) {
+            float px = ((float)x / TERRAIN_CELLS - 0.5f) * TERRAIN_SIZE, pz = ((float)z / TERRAIN_CELLS - 0.5f) * TERRAIN_SIZE;
+            r3_vertex *v = &terrain_vertices[z * n + x];
+            v->position = r3_vec3_make(px, terrain_height(px, pz), pz);
+            const float e = 0.25f;
+            f3_vec3 normal = f3_normalize(f3_v3(terrain_height(px - e, pz) - terrain_height(px + e, pz), 2.0f * e,
+                                                terrain_height(px, pz - e) - terrain_height(px, pz + e)));
+            v->normal = r3_vec3_make(normal.x, normal.y, normal.z);
+            v->u = px * 0.25f;
+            v->v = pz * 0.25f;
+        }
+    int k = 0;
+    for (int z = 0; z < TERRAIN_CELLS; z++)
+        for (int x = 0; x < TERRAIN_CELLS; x++) {
+            uint16_t i0 = (uint16_t)(z * n + x), i1 = (uint16_t)(i0 + 1), i2 = (uint16_t)(i0 + n), i3 = (uint16_t)(i2 + 1);
+            terrain_indices[k++] = i0; terrain_indices[k++] = i2; terrain_indices[k++] = i1;
+            terrain_indices[k++] = i1; terrain_indices[k++] = i2; terrain_indices[k++] = i3;
+        }
+    terrain_render.vertices = terrain_vertices;
+    terrain_render.indices = terrain_indices;
+    terrain_render.vertex_count = n * n;
+    terrain_render.triangle_count = TERRAIN_CELLS * TERRAIN_CELLS * 2;
+    terrain_render.texture = &ground_texture;
+    /* positions straight out of the r3_vertex array: stride sizeof(r3_vertex), 16-bit indices */
+    terrain_collision = f3_mesh_create(&terrain_vertices[0].position.x, (int)sizeof(r3_vertex), n * n, terrain_indices, 2,
+                                       terrain_render.triangle_count);
+}
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* the world                                                                                                    */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+static f3_world *world;
+static int body_color[MAX_BODIES];
+static f3_body *paddle, *held;
+static f3_vec3 held_anchor; /* in the held body's frame */
+static float held_distance;
+static int spawn_counter;
+
+static struct {
+    int show_panel, paused, shadows, contacts, sleep_tint, paddle_on, vsync;
+    float time_scale;
+} settings = { 1, 0, 1, 0, 1, 1, 1, 1.0f };
+
+static f3_body *spawn(f3_body_type type, f3_shape shape, f3_vec3 p, f3_quat q, int color)
+{
+    f3_body_def bd = f3_body_def_default();
+    bd.type = type;
+    bd.shape = shape;
+    bd.position = p;
+    bd.orientation = q;
+    bd.rolling_resistance = 0.05f;
+    f3_body *b = f3_world_create_body(world, &bd);
+    if (b) {
+        body_color[b->index] = color;
+        mesh_for(&shape);
+    }
+    return b;
+}
+
+static f3_shape random_shape(int kind)
+{
+    static const float radii[3] = { 0.25f, 0.35f, 0.5f };
+    static const float boxes[4][3] = { { 0.4f, 0.4f, 0.4f }, { 0.5f, 0.25f, 0.35f }, { 0.3f, 0.3f, 0.6f }, { 0.6f, 0.15f, 0.6f } };
+    static const float capsules[3][2] = { { 0.2f, 0.4f }, { 0.3f, 0.3f }, { 0.15f, 0.6f } };
+    int pick = noise() % 4;
+    if (kind == 0) return f3_sphere(radii[pick % 3]);
+    if (kind == 1) return f3_box(f3_v3(boxes[pick][0], boxes[pick][1], boxes[pick][2]));
+    return f3_capsule(capsules[pick % 3][0], capsules[pick % 3][1]);
+}
+
+static f3_quat random_orientation(void)
+{
+    return f3_q_axis_angle(f3_v3(frand(-1, 1), frand(-1, 1), frand(-1, 1)), frand(0.0f, 2.0f * PI));
+}
+
+static void drop(int kind, f3_vec3 at)
+{
+    spawn(F3_DYNAMIC, random_shape(kind), at, random_orientation(), spawn_counter++ % 5);
+}
+
+static void rain(void)
+{
+    for (int i = 0; i < 40; i++) drop(i % 3, f3_v3(frand(-7, 7), 8.0f + frand(0, 10), frand(-7, 7)));
+}
+
+static void pyramid(f3_vec3 base, int rows)
+{
+    const float h = 0.4f, gap = 0.02f;
+    for (int row = 0; row < rows; row++)
+        for (int i = 0; i < rows - row; i++) {
+            float x = base.x + ((float)i - (float)(rows - row - 1) * 0.5f) * (2.0f * h + gap);
+            spawn(F3_DYNAMIC, f3_box(f3_v3(h, h, h)), f3_v3(x, base.y + h + (float)row * (2.0f * h + gap), base.z), f3_q_identity(),
+                  (row + i) % 2 ? 1 : 0);
+        }
+}
+
+static void reset_world(void)
+{
+    held = NULL;
+    f3_world_clear(world);
+    noise_state = 7;
+    spawn_counter = 0;
+
+    f3_body_def bd = f3_body_def_default();
+    bd.type = F3_STATIC;
+    bd.shape = f3_mesh_shape(terrain_collision);
+    bd.friction = 0.7f;
+    f3_body *ground = f3_world_create_body(world, &bd);
+    if (ground) body_color[ground->index] = -1;
+
+    /* walls around the terrain */
+    for (int i = 0; i < 4; i++) {
+        float s = i & 1 ? 1.0f : -1.0f;
+        f3_vec3 h = i < 2 ? f3_v3(0.5f, 2.0f, WORLD_HALF) : f3_v3(WORLD_HALF, 2.0f, 0.5f);
+        f3_vec3 p = i < 2 ? f3_v3(s * (WORLD_HALF - 0.5f), 4.5f, 0.0f) : f3_v3(0.0f, 4.5f, s * (WORLD_HALF - 0.5f));
+        spawn(F3_STATIC, f3_box(h), p, f3_q_identity(), GREY);
+    }
+    /* a ramp and some steps */
+    spawn(F3_STATIC, f3_box(f3_v3(3.0f, 0.15f, 1.5f)), f3_v3(-6.0f, 1.0f, 5.0f), f3_q_axis_angle(f3_v3(0, 0, 1), -20.0f * PI / 180.0f), GREY);
+    for (int i = 0; i < 4; i++)
+        spawn(F3_STATIC, f3_box(f3_v3(0.5f, 0.2f + 0.2f * (float)i, 1.5f)), f3_v3(5.0f + (float)i, 0.2f + 0.2f * (float)i, 5.5f),
+              f3_q_identity(), GREY);
+
+    /* the paddle: kinematic, so it pushes everything and nothing pushes it */
+    paddle = spawn(F3_KINEMATIC, f3_box(f3_v3(3.2f, 0.3f, 0.12f)), f3_v3(0.0f, 0.3f, 0.0f), f3_q_identity(), 4);
+    if (paddle) f3_body_set_velocity(paddle, f3_v3_zero(), f3_v3(0.0f, settings.paddle_on ? 0.5f : 0.0f, 0.0f));
+
+    pyramid(f3_v3(0.0f, 0.0f, -6.5f), 6);
+    /* a tower of planks, crossing */
+    for (int i = 0; i < 10; i++)
+        spawn(F3_DYNAMIC, f3_box(f3_v3(0.6f, 0.15f, 0.6f)), f3_v3(7.0f, 0.15f + 0.31f * (float)i, -2.0f),
+              f3_q_axis_angle(f3_v3(0, 1, 0), (float)i * 0.3f), 2 + (i & 1));
+    /* capsules lying in a pile, spheres at the top of the ramp */
+    for (int i = 0; i < 6; i++)
+        spawn(F3_DYNAMIC, f3_capsule(0.2f, 0.6f), f3_v3(-6.0f + (float)(i % 3) * 0.5f, 0.3f + (float)(i / 3) * 0.45f, -3.0f),
+              f3_q_axis_angle(f3_v3(1, 0, 0), PI * 0.5f), 3);
+    for (int i = 0; i < 4; i++) spawn(F3_DYNAMIC, f3_sphere(0.35f), f3_v3(-8.0f, 3.0f + (float)i, 4.5f + (float)(i % 2) * 0.8f), f3_q_identity(), i);
+}
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* camera, buffers                                                                                              */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+static const int resolutions[][2] = { { 480, 270 }, { 640, 360 }, { 800, 450 }, { 960, 540 }, { 1280, 720 } };
+#define RESOLUTION_COUNT 5
+static int resolution = 2;
+static int width, height;
+static uint16_t *color_buffer, *depth_buffer;
+static uint8_t *stencil_buffer;
+static r3_clip_vertex *scratch;
+static const int scratch_capacity = 16384;
+static r3_context ctx;
+static r3_ui ui;
+static float fov = 65.0f * PI / 180.0f;
+
+static struct { f3_vec3 eye; float yaw, pitch; } camera;
+
+static void set_resolution(int index)
+{
+    resolution = index < 0 ? 0 : index >= RESOLUTION_COUNT ? RESOLUTION_COUNT - 1 : index;
+    width = resolutions[resolution][0];
+    height = resolutions[resolution][1];
+    free(color_buffer); free(depth_buffer); free(stencil_buffer);
+    color_buffer = (uint16_t *)malloc((size_t)width * height * sizeof *color_buffer);
+    depth_buffer = (uint16_t *)malloc((size_t)width * height * sizeof *depth_buffer);
+    stencil_buffer = (uint8_t *)malloc((size_t)width * height);
+    r3_init(&ctx, width, height, color_buffer, depth_buffer, stencil_buffer, scratch, scratch_capacity);
+    int scale = height / 300;
+    r3_ui_init(&ui, &ctx, scale < 1 ? 1 : scale);
+}
+
+static f3_vec3 camera_forward(void)
+{
+    float cp = cosf(camera.pitch);
+    return f3_v3(sinf(camera.yaw) * cp, sinf(camera.pitch), -cosf(camera.yaw) * cp);
+}
+
+static void camera_look_at(f3_vec3 eye, f3_vec3 target)
+{
+    f3_vec3 d = f3_normalize(f3_sub(target, eye));
+    camera.eye = eye;
+    camera.yaw = atan2f(d.x, -d.z);
+    camera.pitch = asinf(d.y);
+}
+
+/* the ray through a pixel of the colour buffer, unit length */
+static f3_vec3 pixel_ray(int x, int y)
+{
+    f3_vec3 f = camera_forward();
+    f3_vec3 right = f3_normalize(f3_cross(f, f3_v3(0, 1, 0)));
+    f3_vec3 up = f3_cross(right, f);
+    float t = tanf(fov * 0.5f), aspect = (float)width / (float)height;
+    float nx = (2.0f * ((float)x + 0.5f) / (float)width - 1.0f) * t * aspect;
+    float ny = (1.0f - 2.0f * ((float)y + 0.5f) / (float)height) * t;
+    return f3_normalize(f3_add(f, f3_add(f3_scale(right, nx), f3_scale(up, ny))));
+}
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* drawing                                                                                                      */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+static r3_mat4 body_matrix(const f3_body *b)
+{
+    f3_mat3 r = f3_q_to_mat3(b->orientation);
+    r3_mat4 m = r3_mat4_identity();
+    m.m[0] = r.c0.x; m.m[1] = r.c0.y; m.m[2] = r.c0.z;
+    m.m[4] = r.c1.x; m.m[5] = r.c1.y; m.m[6] = r.c1.z;
+    m.m[8] = r.c2.x; m.m[9] = r.c2.y; m.m[10] = r.c2.z;
+    m.m[12] = b->position.x; m.m[13] = b->position.y; m.m[14] = b->position.z;
+    return m;
+}
+
+static r3_sprite contact_sprites[4096];
+static int triangles_drawn;
+
+static void render(void)
+{
+    f3_vec3 f = camera_forward();
+    r3_mat4 view = r3_mat4_look_at(r3_vec3_make(camera.eye.x, camera.eye.y, camera.eye.z),
+                                   r3_vec3_make(camera.eye.x + f.x, camera.eye.y + f.y, camera.eye.z + f.z), r3_vec3_make(0, 1, 0));
+    r3_set_camera(&ctx, &view, fov, 0.05f);
+    ctx.ambient = r3_vec3_make(0.32f, 0.34f, 0.40f);
+    ctx.light_count = 1;
+    r3_light *sun = &ctx.lights[0];
+    memset(sun, 0, sizeof *sun);
+    sun->type = R3_LIGHT_DIRECTIONAL;
+    sun->direction = r3_vec3_normalize(r3_vec3_make(0.45f, -1.0f, 0.35f));
+    sun->color = r3_vec3_make(0.95f, 0.9f, 0.8f);
+    ctx.shadow_brightness = 150;
+    r3_set_fog(&ctx, r3_rgb565(150, 185, 225), 35.0f, 75.0f);
+    r3_clear(&ctx, r3_rgb565(150, 185, 225));
+
+    triangles_drawn = terrain_render.triangle_count;
+    r3_mat4 identity = r3_mat4_identity();
+    r3_draw_mesh(&ctx, &terrain_render, &identity);
+
+    int capacity = f3_world_body_capacity(world);
+    for (int i = 0; i < capacity; i++) {
+        f3_body *b = f3_world_body(world, i);
+        if (!b || b->shape.type == F3_SHAPE_MESH) continue;
+        const r3_mesh *source = mesh_for(&b->shape);
+        if (!source) continue;
+        r3_mesh m = *source;
+        int color = body_color[i] < 0 ? GREY : body_color[i];
+        int variant = b == held ? 2 : (settings.sleep_tint && b->type == F3_DYNAMIC && !b->awake) ? 1 : 0;
+        m.texture = &checker[color][variant];
+        r3_mat4 matrix = body_matrix(b);
+        r3_draw_mesh(&ctx, &m, &matrix);
+        triangles_drawn += m.triangle_count;
+    }
+
+    if (settings.shadows) {
+        for (int i = 0; i < capacity; i++) {
+            f3_body *b = f3_world_body(world, i);
+            if (!b || b->shape.type == F3_SHAPE_MESH) continue;
+            if (b->type == F3_STATIC && b->shape.half_extents.y > 1.5f) continue; /* the walls */
+            const r3_mesh *m = mesh_for(&b->shape);
+            if (!m) continue;
+            r3_mat4 matrix = body_matrix(b);
+            r3_draw_shadow_volume(&ctx, m, &matrix, sun, 15.0f);
+        }
+        r3_apply_shadows(&ctx);
+    }
+
+    if (settings.contacts) {
+        int count, n = 0;
+        const f3_manifold *ms = f3_world_manifolds(world, &count);
+        for (int i = 0; i < count && n < 4096; i++)
+            for (int k = 0; k < ms[i].count && n < 4096; k++) {
+                r3_sprite *s = &contact_sprites[n++];
+                f3_vec3 p = ms[i].points[k].point;
+                s->position = r3_vec3_make(p.x, p.y, p.z);
+                s->size = 0.13f;
+                int touching = ms[i].points[k].depth >= 0.0f;
+                s->r = 255; s->g = (uint8_t)(touching ? 40 : 220); s->b = (uint8_t)(touching ? 40 : 60); s->a = 255;
+            }
+        r3_draw_sprites(&ctx, contact_sprites, n, NULL, R3_BLEND_OPAQUE, 0);
+    }
+    if (held) {
+        f3_vec3 p = f3_body_to_world(held, held_anchor);
+        r3_sprite s = { r3_vec3_make(p.x, p.y, p.z), 0.12f, 255, 255, 255, 255 };
+        r3_draw_sprites(&ctx, &s, 1, NULL, R3_BLEND_OPAQUE, 0);
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* Win32                                                                                                        */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+static HWND window;
+static int running = 1;
+static int key_held[256];
+static r3_ui_input ui_input;
+static int mouse_x = -1, mouse_y = -1, mouse_down, looking, click_pending;
+static POINT look_last;
+static float look_dx, look_dy, wheel;
+static int pending_resolution = -1;
+static int panel_bottom[2]; /* where the two panels ended last frame, in buffer pixels */
+
+static RECT view_rect(void)
+{
+    RECT client, r;
+    GetClientRect(window, &client);
+    int cw = client.right, ch = client.bottom;
+    if ((long long)cw * height > (long long)ch * width) {
+        int w = (int)((long long)ch * width / height);
+        r.left = (cw - w) / 2; r.right = r.left + w; r.top = 0; r.bottom = ch;
+    } else {
+        int h = (int)((long long)cw * height / width);
+        r.left = 0; r.right = cw; r.top = (ch - h) / 2; r.bottom = r.top + h;
+    }
+    return r;
+}
+
+static void to_buffer(int x, int y)
+{
+    RECT r = view_rect();
+    if (r.right <= r.left || r.bottom <= r.top) { mouse_x = mouse_y = -1; return; }
+    mouse_x = (int)((long long)(x - r.left) * width / (r.right - r.left));
+    mouse_y = (int)((long long)(y - r.top) * height / (r.bottom - r.top));
+}
+
+static void present(HDC dc)
+{
+    struct { BITMAPINFOHEADER header; DWORD masks[3]; } info;
+    memset(&info, 0, sizeof info);
+    info.header.biSize = sizeof info.header;
+    info.header.biWidth = width;
+    info.header.biHeight = -height;
+    info.header.biPlanes = 1;
+    info.header.biBitCount = 16;
+    info.header.biCompression = BI_BITFIELDS;
+    info.masks[0] = 0xF800; info.masks[1] = 0x07E0; info.masks[2] = 0x001F;
+    RECT client, r = view_rect(), bar;
+    GetClientRect(window, &client);
+    HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    if (r.left > 0) { SetRect(&bar, 0, 0, r.left, client.bottom); FillRect(dc, &bar, black);
+                      SetRect(&bar, r.right, 0, client.right, client.bottom); FillRect(dc, &bar, black); }
+    if (r.top > 0) { SetRect(&bar, 0, 0, client.right, r.top); FillRect(dc, &bar, black);
+                     SetRect(&bar, 0, r.bottom, client.right, client.bottom); FillRect(dc, &bar, black); }
+    SetStretchBltMode(dc, COLORONCOLOR);
+    StretchDIBits(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, 0, 0, width, height, color_buffer,
+                  (BITMAPINFO *)&info, DIB_RGB_COLORS, SRCCOPY);
+}
+
+static void shoot(void)
+{
+    f3_vec3 f = camera_forward();
+    f3_body_def bd = f3_body_def_default();
+    bd.shape = f3_sphere(0.3f);
+    bd.position = f3_madd(camera.eye, f, 0.8f);
+    bd.linear_velocity = f3_scale(f, 28.0f);
+    bd.density = 4000.0f;
+    bd.restitution = 0.3f;
+    bd.rolling_resistance = 0.05f;
+    f3_body *b = f3_world_create_body(world, &bd);
+    if (b) { body_color[b->index] = 5; mesh_for(&bd.shape); }
+}
+
+/* the ground some way ahead of the camera */
+static f3_vec3 ground_ahead(float distance)
+{
+    f3_vec3 f = camera_forward();
+    f3_vec3 at = f3_madd(camera.eye, f3_normalize(f3_v3(f.x, 0.0f, f.z)), distance);
+    at.x = f3_clampf(at.x, -WORLD_HALF + 4.0f, WORLD_HALF - 4.0f);
+    at.z = f3_clampf(at.z, -WORLD_HALF + 4.0f, WORLD_HALF - 4.0f);
+    at.y = terrain_height(at.x, at.z);
+    return at;
+}
+
+static void drop_in_front(int kind) { drop(kind, f3_add(ground_ahead(5.0f), f3_v3(0.0f, 4.0f, 0.0f))); }
+
+static void pyramid_in_front(void) { pyramid(f3_add(ground_ahead(8.0f), f3_v3(0.0f, 0.05f, 0.0f)), 5); }
+
+static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
+{
+    switch (message) {
+    case WM_CLOSE: running = 0; return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (color_buffer) present(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_KEYDOWN: case WM_SYSKEYDOWN: {
+        int repeat = (lp >> 30) & 1;
+        if (wp < 256) key_held[wp] = 1;
+        switch (wp) {
+        case VK_UP: ui_input.up = 1; break;
+        case VK_DOWN: ui_input.down = 1; break;
+        case VK_LEFT: ui_input.left = 1; break;
+        case VK_RIGHT: ui_input.right = 1; break;
+        case VK_RETURN: ui_input.activate = 1; break;
+        case VK_BACK: ui_input.back = 1; break;
+        }
+        if (repeat) break;
+        switch (wp) {
+        case VK_ESCAPE: running = 0; break;
+        case VK_F1: settings.show_panel = !settings.show_panel; break;
+        case VK_SPACE: shoot(); break;
+        case '1': drop_in_front(0); break;
+        case '2': drop_in_front(1); break;
+        case '3': drop_in_front(2); break;
+        case '4': rain(); break;
+        case '5': pyramid_in_front(); break;
+        case 'R': reset_world(); break;
+        case 'P': settings.paused = !settings.paused; break;
+        case 'C': settings.contacts = !settings.contacts; break;
+        case 'Z': settings.sleep_tint = !settings.sleep_tint; break;
+        case 'H': settings.shadows = !settings.shadows; break;
+        case 'V': settings.vsync = !settings.vsync; break;
+        }
+        if (message == WM_SYSKEYDOWN && wp != VK_F4) return 0;
+        break;
+    }
+    case WM_KEYUP: case WM_SYSKEYUP:
+        if (wp < 256) key_held[wp] = 0;
+        break;
+    case WM_KILLFOCUS:
+        memset(key_held, 0, sizeof key_held);
+        mouse_down = 0;
+        held = NULL;
+        if (looking) { looking = 0; ReleaseCapture(); ShowCursor(TRUE); }
+        break;
+    case WM_MOUSEMOVE:
+        to_buffer((short)LOWORD(lp), (short)HIWORD(lp));
+        if (looking) {
+            POINT p;
+            GetCursorPos(&p);
+            look_dx += (float)(p.x - look_last.x);
+            look_dy += (float)(p.y - look_last.y);
+            SetCursorPos(look_last.x, look_last.y);
+        }
+        return 0;
+    case WM_LBUTTONDOWN:
+        SetCapture(hwnd);
+        mouse_down = 1;
+        click_pending = 1;
+        to_buffer((short)LOWORD(lp), (short)HIWORD(lp));
+        return 0;
+    case WM_LBUTTONUP:
+        if (!looking) ReleaseCapture();
+        mouse_down = 0;
+        held = NULL;
+        return 0;
+    case WM_RBUTTONDOWN:
+        looking = 1;
+        SetCapture(hwnd);
+        GetCursorPos(&look_last);
+        ShowCursor(FALSE);
+        return 0;
+    case WM_RBUTTONUP:
+        if (looking) { looking = 0; ReleaseCapture(); ShowCursor(TRUE); }
+        return 0;
+    case WM_MOUSEWHEEL: wheel += (float)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA; return 0;
+    }
+    return DefWindowProcA(hwnd, message, wp, lp);
+}
+
+static double now_seconds(void)
+{
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER counter;
+    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&counter);
+    return (double)counter.QuadPart / (double)frequency.QuadPart;
+}
+
+static void fly(float dt)
+{
+    if (looking) {
+        camera.yaw += look_dx * 0.0025f;
+        camera.pitch -= look_dy * 0.0025f;
+        camera.pitch = f3_clampf(camera.pitch, -1.5f, 1.5f);
+    }
+    look_dx = look_dy = 0.0f;
+    float speed = (key_held[VK_SHIFT] ? 14.0f : 5.0f) * dt;
+    f3_vec3 f = camera_forward(), right = f3_v3(cosf(camera.yaw), 0.0f, sinf(camera.yaw));
+    float move_f = (float)(key_held['W'] - key_held['S']), move_r = (float)(key_held['D'] - key_held['A']);
+    float move_u = (float)(key_held['E'] - key_held['Q']);
+    if (held) held_distance = f3_clampf(held_distance + wheel * 0.8f, 1.5f, 40.0f);
+    else move_f += wheel * 4.0f;
+    wheel = 0.0f;
+    camera.eye = f3_add(camera.eye, f3_scale(f3_add(f3_scale(f, move_f), f3_add(f3_scale(right, move_r), f3_v3(0, move_u, 0))), speed));
+}
+
+/* picking up: a ray from the mouse; the hit point of a dynamic body becomes the handle */
+static void handle_click(void)
+{
+    if (!click_pending) return;
+    click_pending = 0;
+    int panel_w = 150 * ui.scale, margin = 4 * ui.scale;
+    if (settings.show_panel && ((mouse_x < margin + panel_w && mouse_y < panel_bottom[0]) ||
+                                (mouse_x > width - margin - panel_w && mouse_y < panel_bottom[1])))
+        return; /* the UI's */
+    f3_raycast_hit hit;
+    f3_vec3 dir = pixel_ray(mouse_x, mouse_y);
+    if (f3_world_raycast(world, camera.eye, dir, 200.0f, NULL, &hit) && hit.body->type == F3_DYNAMIC) {
+        held = hit.body;
+        held_anchor = f3_body_to_local(held, hit.point);
+        held_distance = hit.distance;
+        f3_body_wake(held);
+    }
+}
+
+/* the handle follows the mouse: an impulse towards the target, with damping, limited so heavy bodies lag */
+static void drag(float dt)
+{
+    if (!held || !mouse_down) { held = NULL; return; }
+    f3_vec3 target = f3_madd(camera.eye, pixel_ray(mouse_x, mouse_y), held_distance);
+    f3_vec3 p = f3_body_to_world(held, held_anchor);
+    f3_vec3 v = f3_body_point_velocity(held, p);
+    f3_vec3 desired = f3_scale(f3_sub(target, p), 12.0f);
+    f3_vec3 impulse = f3_scale(f3_sub(desired, v), held->mass * 0.25f);
+    impulse = f3_add(impulse, f3_scale(f3_v3(0, 9.81f, 0), held->mass * dt)); /* carry its weight */
+    float limit = held->mass * 60.0f * dt, l = f3_len(impulse);
+    if (l > limit) impulse = f3_scale(impulse, limit / l);
+    f3_body_apply_impulse(held, impulse, p);
+    held->angular_velocity = f3_scale(held->angular_velocity, 0.95f);
+}
+
+static double physics_ms;
+
+static void draw_ui(double render_ms, double fps)
+{
+    r3_ui_input in = ui_input;
+    in.mouse_x = looking ? -1 : mouse_x;
+    in.mouse_y = looking ? -1 : mouse_y;
+    in.mouse_down = mouse_down && !held;
+    memset(&ui_input, 0, sizeof ui_input);
+    r3_ui_begin(&ui, &in);
+    int s = ui.scale, line = r3_ui_line_height(&ui);
+    uint16_t dim = r3_rgb565(40, 50, 70);
+    f3_world_stats st = f3_world_get_stats(world);
+    if (settings.show_panel) {
+        int panel_width = 150 * s, margin = 4 * s;
+        r3_ui_panel_begin(&ui, "F3D physics", margin, margin, panel_width, 0);
+        r3_ui_label(&ui, "%.0f fps, draw %.1f ms", fps, render_ms);
+        r3_ui_label(&ui, "physics %.2f ms", physics_ms);
+        r3_ui_label(&ui, "%d bodies, %d awake", st.bodies, st.awake_bodies);
+        r3_ui_label(&ui, "%d pairs, %d contacts", st.pairs, st.contacts);
+        r3_ui_label(&ui, "%dx%d, %d tris", width, height, triangles_drawn);
+        r3_ui_checkbox(&ui, "Paused (P)", &settings.paused);
+        if (r3_ui_checkbox(&ui, "Paddle", &settings.paddle_on) && paddle)
+            f3_body_set_velocity(paddle, f3_v3_zero(), f3_v3(0.0f, settings.paddle_on ? 0.5f : 0.0f, 0.0f));
+        r3_ui_checkbox(&ui, "Shadows (H)", &settings.shadows);
+        r3_ui_checkbox(&ui, "Contacts (C)", &settings.contacts);
+        r3_ui_checkbox(&ui, "Sleep tint (Z)", &settings.sleep_tint);
+        r3_ui_checkbox(&ui, "VSync (V)", &settings.vsync);
+        r3_ui_slider(&ui, "Time", &settings.time_scale, 0.05f, 2.0f);
+        if (r3_ui_button(&ui, "Resolution +")) pending_resolution = resolution + 1;
+        if (r3_ui_button(&ui, "Resolution -")) pending_resolution = resolution - 1;
+        panel_bottom[0] = ui.cursor_y + 4 * s;
+        r3_ui_panel_end(&ui);
+
+        r3_ui_panel_begin(&ui, "Spawn", width - margin - panel_width, margin, panel_width, 0);
+        if (r3_ui_button(&ui, "Sphere (1)")) drop_in_front(0);
+        if (r3_ui_button(&ui, "Box (2)")) drop_in_front(1);
+        if (r3_ui_button(&ui, "Capsule (3)")) drop_in_front(2);
+        if (r3_ui_button(&ui, "Rain of 40 (4)")) rain();
+        if (r3_ui_button(&ui, "Pyramid (5)")) pyramid_in_front();
+        if (r3_ui_button(&ui, "Shoot ball (Space)")) shoot();
+        if (r3_ui_button(&ui, "Reset (R)")) reset_world();
+        if (r3_ui_button(&ui, "Quit")) running = 0;
+        panel_bottom[1] = ui.cursor_y + 4 * s;
+        r3_ui_panel_end(&ui);
+    }
+    const char *help = "LMB drag  RMB+WASD fly  wheel  Space shoot  1-5 spawn  R reset  P pause  F1 panel";
+    if (r3_ui_text_width(&ui, help) + 12 * s <= width) r3_ui_text(&ui, 6 * s, height - line - 4 * s, dim, "%s", help);
+    r3_ui_end(&ui);
+}
+
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, int show)
+{
+    (void)previous; (void)command_line;
+    SetProcessDPIAware();
+
+    make_textures();
+    make_terrain();
+    f3_world_def wd = f3_world_def_default();
+    wd.max_bodies = MAX_BODIES;
+    world = f3_world_create(&wd);
+    if (!world || !terrain_collision) {
+        MessageBoxA(NULL, "Out of memory", "F3D demo", MB_ICONERROR);
+        return 1;
+    }
+    reset_world();
+    scratch = (r3_clip_vertex *)malloc(sizeof *scratch * (size_t)scratch_capacity);
+    set_resolution(resolution);
+    camera_look_at(f3_v3(-3.0f, 7.0f, 14.0f), f3_v3(0.0f, 0.5f, -2.0f));
+
+    /* f3d_demo --readme: no window. Renders the README pictures at 480x270 next to the exe: a rain of bodies and a
+       ball through the pyramid (readme_hero.bmp), the contact points once it has settled (readme_contacts.bmp) and
+       the sleeping bodies tinted dark (readme_sleep.bmp). */
+    if (strstr(command_line, "--readme")) {
+        char folder[MAX_PATH], path[MAX_PATH + 64];
+        GetModuleFileNameA(NULL, folder, MAX_PATH);
+        char *slash = strrchr(folder, '\\');
+        if (slash) *slash = '\0';
+        set_resolution(0);
+        f3_vec3 hero_eye = f3_v3(-11.0f, 4.8f, 7.5f);
+        for (int step = 0; step <= 720; step++) {
+            if (step == 20) rain();
+            if (step == 40) {
+                /* a heavy ball that reaches the middle of the pyramid half a second later, gravity included */
+                const float t = 0.5f;
+                f3_vec3 from = f3_v3(-6.0f, 3.0f, 2.0f), to = f3_v3(0.0f, 1.3f, -6.5f);
+                f3_body_def bd = f3_body_def_default();
+                bd.shape = f3_sphere(0.35f);
+                bd.position = from;
+                bd.linear_velocity = f3_add(f3_scale(f3_sub(to, from), 1.0f / t), f3_v3(0.0f, 0.5f * 9.81f * t, 0.0f));
+                bd.density = 6000.0f;
+                f3_body *ball = f3_world_create_body(world, &bd);
+                if (ball) { body_color[ball->index] = 5; mesh_for(&bd.shape); }
+            }
+            if (step == 84) {
+                camera_look_at(hero_eye, f3_v3(0.5f, 1.4f, -5.5f));
+                render();
+                snprintf(path, sizeof path, "%s\\readme_hero.bmp", folder);
+                save_bmp_565(path, color_buffer, width, height);
+            }
+            if (step == 92) {
+                camera_look_at(f3_v3(-3.4f, 2.4f, -10.2f), f3_v3(0.2f, 1.0f, -6.4f)); /* the sunny side */
+                settings.contacts = 1;
+                render();
+                settings.contacts = 0;
+                snprintf(path, sizeof path, "%s\\readme_contacts.bmp", folder);
+                save_bmp_565(path, color_buffer, width, height);
+            }
+            if (step == 720) {
+                camera_look_at(f3_v3(3.0f, 11.0f, 13.0f), f3_v3(0.0f, 0.0f, -3.0f));
+                render();
+                snprintf(path, sizeof path, "%s\\readme_sleep.bmp", folder);
+                save_bmp_565(path, color_buffer, width, height);
+            }
+            f3_world_step(world, FIXED_DT);
+        }
+        return 0;
+    }
+
+    /* f3d_demo --capture: no window. Simulates the scene, with a rain of bodies at 1 s, and saves frames at 0, 1.5
+       and 6 seconds (capture_<t>.bmp) and the timings (capture.txt) next to the exe. */
+    if (strstr(command_line, "--capture")) {
+        char folder[MAX_PATH], path[MAX_PATH + 64];
+        GetModuleFileNameA(NULL, folder, MAX_PATH);
+        char *slash = strrchr(folder, '\\');
+        if (slash) *slash = '\0';
+        snprintf(path, sizeof path, "%s\\capture.txt", folder);
+        FILE *log = fopen(path, "w");
+        settings.contacts = strstr(command_line, "--contacts") != NULL;
+        const int shots[3] = { 0, 90, 360 };
+        int shot = 0;
+        double total_ms = 0.0, worst_ms = 0.0;
+        for (int step = 0; step <= 360; step++) {
+            if (step == 60) rain();
+            if (step == shots[shot]) {
+                render();
+                snprintf(path, sizeof path, "%s\\capture_%d.bmp", folder, step);
+                save_bmp_565(path, color_buffer, width, height);
+                f3_world_stats st = f3_world_get_stats(world);
+                if (log) fprintf(log, "t=%.2f s: %d bodies, %d awake, %d pairs, %d contacts\n", step * FIXED_DT, st.bodies,
+                                 st.awake_bodies, st.pairs, st.contacts);
+                if (shot < 2) shot++;
+            }
+            f3_world_step(world, FIXED_DT);
+            double ms = f3_world_get_stats(world).step_ms;
+            total_ms += ms;
+            if (ms > worst_ms) worst_ms = ms;
+        }
+        if (log) {
+            fprintf(log, "physics: %.3f ms per step on average, %.3f ms at worst\n", total_ms / 361.0, worst_ms);
+            fclose(log);
+        }
+        return 0;
+    }
+
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = window_proc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    wc.lpszClassName = "F3DDemo";
+    RegisterClassA(&wc);
+    RECT r = { 0, 0, 1280, 720 };
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    AdjustWindowRect(&r, style, FALSE);
+    window = CreateWindowA("F3DDemo", "F3D - physics demo", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
+                           r.bottom - r.top, NULL, NULL, instance, NULL);
+    ShowWindow(window, show);
+
+    double last = now_seconds(), fps_clock = last, render_ms = 0.0, fps = 0.0, accumulator = 0.0;
+    int fps_frames = 0;
+    char title[160];
+    while (running) {
+        MSG msg;
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) running = 0;
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        if (!running) break;
+        if (IsIconic(window)) { Sleep(50); last = now_seconds(); continue; }
+
+        double now = now_seconds();
+        float dt = (float)(now - last);
+        if (dt > 0.1f) dt = 0.1f;
+        last = now;
+        fly(dt);
+        handle_click();
+
+        /* fixed steps of 1/60 s, at most 4 a frame */
+        if (!settings.paused) {
+            accumulator += dt * settings.time_scale;
+            int steps = 0;
+            double begin = now_seconds();
+            while (accumulator >= FIXED_DT && steps < 4) {
+                drag(FIXED_DT);
+                f3_world_step(world, FIXED_DT);
+                accumulator -= FIXED_DT;
+                steps++;
+            }
+            if (steps == 4) accumulator = 0.0;
+            if (steps) physics_ms = physics_ms * 0.9 + (now_seconds() - begin) * 1000.0 / steps * 0.1;
+            /* whatever fell over the walls goes */
+            int capacity = f3_world_body_capacity(world);
+            for (int i = 0; i < capacity; i++) {
+                f3_body *b = f3_world_body(world, i);
+                if (b && b->type == F3_DYNAMIC && b->position.y < -20.0f) {
+                    if (b == held) held = NULL;
+                    f3_world_destroy_body(world, b);
+                }
+            }
+        } else {
+            accumulator = 0.0;
+        }
+
+        double begin = now_seconds();
+        render();
+        render_ms = render_ms * 0.9 + (now_seconds() - begin) * 1000.0 * 0.1;
+        draw_ui(render_ms, fps);
+
+        HDC dc = GetDC(window);
+        present(dc);
+        ReleaseDC(window, dc);
+        if (settings.vsync) DwmFlush();
+        if (pending_resolution >= 0) { set_resolution(pending_resolution); pending_resolution = -1; }
+
+        fps_frames++;
+        if (now - fps_clock >= 0.5) {
+            fps = fps_frames / (now - fps_clock);
+            fps_frames = 0;
+            fps_clock = now;
+            f3_world_stats st = f3_world_get_stats(world);
+            snprintf(title, sizeof title, "F3D - physics demo  |  %d bodies  |  %.0f fps  |  physics %.2f ms  |  draw %.1f ms",
+                     st.bodies, fps, physics_ms, render_ms);
+            SetWindowTextA(window, title);
+        }
+    }
+
+    DestroyWindow(window);
+    f3_world_destroy(world);
+    f3_mesh_destroy(terrain_collision);
+    return 0;
+}
