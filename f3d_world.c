@@ -29,6 +29,9 @@ struct f3_world {
     int *parent;             /* islands: union-find over body indices */
     float *island_sleep;
     int *island_awake;
+    f3_joint *joints;
+    int joint_capacity, joint_count;
+    f3_body ground;          /* what a joint with no second body is joined to: static, at the origin */
     int scratch[SCRATCH_TRIANGLES];
     f3_world_stats stats;
 };
@@ -97,9 +100,11 @@ f3_world_def f3_world_def_default(void)
     memset(&d, 0, sizeof d);
     d.gravity = f3_v3(0.0f, -9.81f, 0.0f);
     d.max_bodies = 1024;
+    d.max_joints = 1024;
     d.substeps = 2;
     d.velocity_iterations = 8;
     d.relax_iterations = 3;
+    d.joint_iterations = 4;
     d.contact_margin = 0.02f;
     d.baumgarte = 0.2f;
     d.linear_slop = 0.005f;
@@ -306,10 +311,16 @@ f3_world *f3_world_create(const f3_world_def *def)
     w->parent = (int *)malloc(sizeof *w->parent * (size_t)w->capacity);
     w->island_sleep = (float *)malloc(sizeof *w->island_sleep * (size_t)w->capacity);
     w->island_awake = (int *)malloc(sizeof *w->island_awake * (size_t)w->capacity);
-    if (!w->bodies || !w->order || !w->parent || !w->island_sleep || !w->island_awake) {
+    w->joint_capacity = d.max_joints > 0 ? d.max_joints : 0;
+    w->joints = (f3_joint *)calloc((size_t)(w->joint_capacity > 0 ? w->joint_capacity : 1), sizeof *w->joints);
+    if (!w->bodies || !w->order || !w->parent || !w->island_sleep || !w->island_awake || !w->joints) {
         f3_world_destroy(w);
         return NULL;
     }
+    w->ground.type = F3_STATIC;
+    w->ground.orientation = f3_q_identity();
+    w->ground.index = -1;
+    w->ground.joint_list = -1;
     return w;
 }
 
@@ -325,6 +336,7 @@ void f3_world_destroy(f3_world *world)
     free(world->parent);
     free(world->island_sleep);
     free(world->island_awake);
+    free(world->joints);
     free(world);
 }
 
@@ -356,6 +368,7 @@ f3_body *f3_world_create_body(f3_world *world, const f3_body_def *def)
     b->user = def->user;
     b->index = slot;
     b->in_use = 1;
+    b->joint_list = -1;
     if (def->type == F3_DYNAMIC) {
         float density = def->density > 0.0f ? def->density : 1.0f;
         b->mass = mass * density;
@@ -383,6 +396,7 @@ static int bounds_touch(const f3_body *a, const f3_body *b, float margin)
 void f3_world_destroy_body(f3_world *world, f3_body *body)
 {
     if (!body || !body->in_use) return;
+    while (body->joint_list >= 0) f3_world_destroy_joint(world, &world->joints[body->joint_list]);
     /* whatever rested on it must fall */
     for (int i = 0; i < world->capacity; i++) {
         f3_body *o = &world->bodies[i];
@@ -401,7 +415,9 @@ void f3_world_destroy_body(f3_world *world, f3_body *body)
 void f3_world_clear(f3_world *world)
 {
     for (int i = 0; i < world->capacity; i++) world->bodies[i].in_use = 0;
+    for (int i = 0; i < world->joint_capacity; i++) world->joints[i].in_use = 0;
     world->body_count = 0;
+    world->joint_count = 0;
     world->manifolds.count = 0;
     world->previous.count = 0;
 }
@@ -421,6 +437,115 @@ const f3_manifold *f3_world_manifolds(const f3_world *world, int *count)
 }
 
 f3_world_stats f3_world_get_stats(const f3_world *world) { return world->stats; }
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* joints (the solver is in f3d_joint.c)                                                                        */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+f3_joint *f3_world_create_joint(f3_world *world, const f3_joint_def *def)
+{
+    f3_body *a = def->a, *b = def->b;
+    if (!b || !b->in_use || a == b || (a && !a->in_use)) return NULL;
+    if (b->type != F3_DYNAMIC && (!a || a->type != F3_DYNAMIC)) return NULL;
+    if ((int)def->type < F3_JOINT_BALL || (int)def->type > F3_JOINT_DISTANCE) return NULL;
+    if (def->enable_limit && def->lower > def->upper) return NULL;
+    f3_vec3 axis = def->axis;
+    if (def->type == F3_JOINT_HINGE || def->type == F3_JOINT_SLIDER) {
+        if (f3_len2(axis) < 1e-12f) return NULL;
+        axis = f3_normalize(axis);
+    }
+    int slot = -1;
+    for (int i = 0; i < world->joint_capacity; i++)
+        if (!world->joints[i].in_use) { slot = i; break; }
+    if (slot < 0) return NULL;
+
+    const f3_body *aa = a ? a : &world->ground;
+    f3_vec3 anchor_b = def->type == F3_JOINT_DISTANCE ? def->anchor_b : def->anchor;
+    f3_joint *j = &world->joints[slot];
+    memset(j, 0, sizeof *j);
+    j->type = def->type;
+    j->a = a;
+    j->b = b;
+    j->local_anchor_a = f3_body_to_local(aa, def->anchor);
+    j->local_anchor_b = f3_body_to_local(b, anchor_b);
+    j->local_axis_a = f3_unrotate(aa->orientation, axis);
+    j->local_axis_b = f3_unrotate(b->orientation, axis);
+    j->reference = f3_q_normalize(f3_q_mul(f3_q_conj(aa->orientation), b->orientation));
+    j->enable_limit = def->enable_limit;
+    j->lower = def->lower;
+    j->upper = def->upper;
+    j->enable_motor = def->enable_motor;
+    j->motor_speed = def->motor_speed;
+    j->max_motor_force = f3_maxf(def->max_motor_force, 0.0f);
+    j->length = def->length > 0.0f ? def->length : f3_len(f3_sub(anchor_b, def->anchor));
+    j->spring_hz = f3_maxf(def->spring_hz, 0.0f);
+    j->spring_damping = f3_maxf(def->spring_damping, 0.0f);
+    j->collide_connected = def->collide_connected;
+    j->user = def->user;
+    j->index = slot;
+    j->in_use = 1;
+    j->next_b = b->joint_list;
+    b->joint_list = slot;
+    j->next_a = -1;
+    if (a) {
+        j->next_a = a->joint_list;
+        a->joint_list = slot;
+    }
+    world->joint_count++;
+    f3_joint_wake(j);
+    return j;
+}
+
+static void unlink_joint(f3_world *w, f3_body *body, int index)
+{
+    int *link = &body->joint_list;
+    while (*link >= 0) {
+        f3_joint *o = &w->joints[*link];
+        int *next = o->b == body ? &o->next_b : &o->next_a;
+        if (*link == index) {
+            *link = *next;
+            return;
+        }
+        link = next;
+    }
+}
+
+void f3_world_destroy_joint(f3_world *world, f3_joint *joint)
+{
+    if (!joint || !joint->in_use) return;
+    f3_joint_wake(joint);
+    if (joint->a) unlink_joint(world, joint->a, joint->index);
+    unlink_joint(world, joint->b, joint->index);
+    joint->in_use = 0;
+    world->joint_count--;
+}
+
+int f3_world_joint_capacity(const f3_world *world) { return world->joint_capacity; }
+
+f3_joint *f3_world_joint(f3_world *world, int index)
+{
+    if (index < 0 || index >= world->joint_capacity || !world->joints[index].in_use) return NULL;
+    return &world->joints[index];
+}
+
+/* a joint between them that keeps them from colliding */
+static int joined(const f3_world *w, const f3_body *a, const f3_body *b)
+{
+    for (int i = a->joint_list; i >= 0;) {
+        const f3_joint *j = &w->joints[i];
+        if (!j->collide_connected && (j->a == b || j->b == b)) return 1;
+        i = j->b == a ? j->next_b : j->next_a;
+    }
+    return 0;
+}
+
+static f3_body *joint_a(f3_world *w, f3_joint *j) { return j->a ? j->a : &w->ground; }
+
+/* solved while either body is awake; islands make both sleep or wake together */
+static int joint_awake(const f3_joint *j)
+{
+    return (j->b->type == F3_DYNAMIC && j->b->awake) || (j->a && j->a->type == F3_DYNAMIC && j->a->awake);
+}
 
 /* ------------------------------------------------------------------------------------------------------------ */
 /* broad phase                                                                                                  */
@@ -492,6 +617,7 @@ static void find_pairs(f3_world *w, float h)
             if (a->type != F3_DYNAMIC && b->type != F3_DYNAMIC) continue;
             if (!moving(a) && !moving(b)) continue;
             if (!bounds_touch(a, b, w->def.contact_margin + a->speculative + b->speculative)) continue;
+            if (a->joint_list >= 0 && b->joint_list >= 0 && joined(w, a, b)) continue;
             if (a->shape.type <= b->shape.type) add_pair(w, a->index, b->index);
             else add_pair(w, b->index, a->index);
         }
@@ -583,6 +709,12 @@ static void build_islands(f3_world *w)
         int ra = find_root(w->parent, m->a->index), rb = find_root(w->parent, m->b->index);
         if (ra != rb) w->parent[ra] = rb;
     }
+    for (int i = 0; i < w->joint_capacity; i++) {
+        const f3_joint *j = &w->joints[i];
+        if (!j->in_use || !j->a || j->a->type != F3_DYNAMIC || j->b->type != F3_DYNAMIC) continue;
+        int ra = find_root(w->parent, j->a->index), rb = find_root(w->parent, j->b->index);
+        if (ra != rb) w->parent[ra] = rb;
+    }
     for (int i = 0; i < w->capacity; i++) {
         f3_body *b = &w->bodies[i];
         b->island = b->in_use ? find_root(w->parent, i) : -1;
@@ -601,6 +733,13 @@ static void wake_islands(f3_world *w)
         const f3_manifold *m = &w->manifolds.items[i];
         const f3_body *k = m->a->type == F3_KINEMATIC ? m->a : m->b->type == F3_KINEMATIC ? m->b : NULL;
         const f3_body *d = k == m->a ? m->b : m->a;
+        if (k && d->type == F3_DYNAMIC && moving(k)) w->island_awake[d->island] = 2;
+    }
+    for (int i = 0; i < w->joint_capacity; i++) {
+        const f3_joint *j = &w->joints[i];
+        if (!j->in_use || !j->a) continue;
+        const f3_body *k = j->a->type == F3_KINEMATIC ? j->a : j->b->type == F3_KINEMATIC ? j->b : NULL;
+        const f3_body *d = k == j->a ? j->b : j->a;
         if (k && d->type == F3_DYNAMIC && moving(k)) w->island_awake[d->island] = 2;
     }
     for (int i = 0; i < w->capacity; i++) {
@@ -635,30 +774,6 @@ static void sleep_islands(f3_world *w)
 /* solver                                                                                                       */
 /* ------------------------------------------------------------------------------------------------------------ */
 
-static float effective_mass(const f3_body *a, const f3_body *b, f3_vec3 ra, f3_vec3 rb, f3_vec3 dir)
-{
-    f3_vec3 ca = f3_cross(ra, dir), cb = f3_cross(rb, dir);
-    float k = a->inv_mass + b->inv_mass + f3_dot(ca, f3_m3_mul(&a->inv_inertia_world, ca)) +
-              f3_dot(cb, f3_m3_mul(&b->inv_inertia_world, cb));
-    return k > 0.0f ? 1.0f / k : 0.0f;
-}
-
-static void apply(f3_body *a, f3_body *b, f3_vec3 ra, f3_vec3 rb, f3_vec3 p)
-{
-    /* p acts on b, -p on a; inverse masses of static and kinematic bodies are zero */
-    a->linear_velocity = f3_madd(a->linear_velocity, p, -a->inv_mass);
-    a->angular_velocity = f3_sub(a->angular_velocity, f3_m3_mul(&a->inv_inertia_world, f3_cross(ra, p)));
-    b->linear_velocity = f3_madd(b->linear_velocity, p, b->inv_mass);
-    b->angular_velocity = f3_add(b->angular_velocity, f3_m3_mul(&b->inv_inertia_world, f3_cross(rb, p)));
-}
-
-static f3_vec3 relative_velocity(const f3_body *a, const f3_body *b, f3_vec3 ra, f3_vec3 rb)
-{
-    f3_vec3 va = f3_add(a->linear_velocity, f3_cross(a->angular_velocity, ra));
-    f3_vec3 vb = f3_add(b->linear_velocity, f3_cross(b->angular_velocity, rb));
-    return f3_sub(vb, va);
-}
-
 static void prepare_contacts(f3_world *w, float h)
 {
     const f3_world_def *d = &w->def;
@@ -669,20 +784,20 @@ static void prepare_contacts(f3_world *w, float h)
             f3_contact *c = &m->points[k];
             c->ra = f3_sub(c->point, a->position);
             c->rb = f3_sub(c->point, b->position);
-            c->normal_mass = effective_mass(a, b, c->ra, c->rb, m->normal);
-            c->tangent_mass[0] = effective_mass(a, b, c->ra, c->rb, m->tangent[0]);
-            c->tangent_mass[1] = effective_mass(a, b, c->ra, c->rb, m->tangent[1]);
+            c->normal_mass = f3__effective_mass(a, b, c->ra, c->rb, m->normal);
+            c->tangent_mass[0] = f3__effective_mass(a, b, c->ra, c->rb, m->tangent[0]);
+            c->tangent_mass[1] = f3__effective_mass(a, b, c->ra, c->rb, m->tangent[1]);
             if (c->depth > 0.0f)
                 c->bias = f3_minf(d->baumgarte / h * f3_maxf(c->depth - d->linear_slop, 0.0f), d->max_correction_velocity);
             else
                 c->bias = c->depth / h; /* speculative: may close the gap, no more */
-            float vn = f3_dot(relative_velocity(a, b, c->ra, c->rb), m->normal);
+            float vn = f3_dot(f3__relative_velocity(a, b, c->ra, c->rb), m->normal);
             c->restitution_bias = 0.0f;
             if (vn < -d->restitution_threshold && c->depth - vn * h >= 0.0f) c->restitution_bias = -m->restitution * vn;
             /* warm start */
             f3_vec3 p = f3_add(f3_scale(m->normal, c->normal_impulse),
                                f3_add(f3_scale(m->tangent[0], c->tangent_impulse[0]), f3_scale(m->tangent[1], c->tangent_impulse[1])));
-            apply(a, b, c->ra, c->rb, p);
+            f3__apply(a, b, c->ra, c->rb, p);
         }
     }
 }
@@ -718,7 +833,7 @@ static void solve_contacts(f3_world *w, int use_bias)
         for (int k = 0; k < m->count; k++) {
             f3_contact *c = &m->points[k];
             /* friction inside a circular cone */
-            f3_vec3 dv = relative_velocity(a, b, c->ra, c->rb);
+            f3_vec3 dv = f3__relative_velocity(a, b, c->ra, c->rb);
             float j0 = c->tangent_impulse[0] - c->tangent_mass[0] * f3_dot(dv, m->tangent[0]);
             float j1 = c->tangent_impulse[1] - c->tangent_mass[1] * f3_dot(dv, m->tangent[1]);
             float limit = m->friction * c->normal_impulse, l2 = j0 * j0 + j1 * j1;
@@ -730,17 +845,40 @@ static void solve_contacts(f3_world *w, int use_bias)
             f3_vec3 p = f3_add(f3_scale(m->tangent[0], j0 - c->tangent_impulse[0]), f3_scale(m->tangent[1], j1 - c->tangent_impulse[1]));
             c->tangent_impulse[0] = j0;
             c->tangent_impulse[1] = j1;
-            apply(a, b, c->ra, c->rb, p);
+            f3__apply(a, b, c->ra, c->rb, p);
 
             /* non-penetration */
-            dv = relative_velocity(a, b, c->ra, c->rb);
+            dv = f3__relative_velocity(a, b, c->ra, c->rb);
             float vn = f3_dot(dv, m->normal);
             float bias = use_bias || c->depth <= 0.0f ? c->bias : 0.0f;
             float target = c->restitution_bias > 0.0f ? f3_maxf(bias, c->restitution_bias) : bias;
             float jn = f3_maxf(c->normal_impulse - c->normal_mass * (vn - target), 0.0f);
-            apply(a, b, c->ra, c->rb, f3_scale(m->normal, jn - c->normal_impulse));
+            f3__apply(a, b, c->ra, c->rb, f3_scale(m->normal, jn - c->normal_impulse));
             c->normal_impulse = jn;
         }
+    }
+}
+
+static void solve_joints(f3_world *w)
+{
+    for (int i = 0; i < w->joint_capacity; i++) {
+        f3_joint *j = &w->joints[i];
+        if (j->in_use && joint_awake(j)) f3__joint_solve(j, joint_a(w, j), j->b);
+    }
+}
+
+/* what the velocities left of the joints' errors is taken out of the positions */
+static void correct_joints(f3_world *w)
+{
+    if (!w->joint_count) return;
+    for (int it = 0; it < w->def.joint_iterations; it++)
+        for (int i = 0; i < w->joint_capacity; i++) {
+            f3_joint *j = &w->joints[i];
+            if (j->in_use && joint_awake(j)) f3__joint_correct(j, joint_a(w, j), j->b);
+        }
+    for (int i = 0; i < w->capacity; i++) {
+        f3_body *b = &w->bodies[i];
+        if (b->in_use && b->type == F3_DYNAMIC && b->awake && b->joint_list >= 0) update_derived(b);
     }
 }
 
@@ -794,9 +932,16 @@ static void substep(f3_world *w, float h)
     build_islands(w);
     wake_islands(w);
 
-    /* 4. velocities */
+    /* 4. velocities: joints first, so the contacts have the last word against overlapping */
     prepare_contacts(w, h);
-    for (int it = 0; it < d->velocity_iterations; it++) solve_contacts(w, 1);
+    for (int i = 0; i < w->joint_capacity; i++) {
+        f3_joint *j = &w->joints[i];
+        if (j->in_use && joint_awake(j)) f3__joint_prepare(j, joint_a(w, j), j->b, h);
+    }
+    for (int it = 0; it < d->velocity_iterations; it++) {
+        solve_joints(w);
+        solve_contacts(w, 1);
+    }
 
     /* 5. positions */
     for (int i = 0; i < w->capacity; i++) {
@@ -812,9 +957,17 @@ static void substep(f3_world *w, float h)
         b->orientation = f3_q_integrate(b->orientation, b->angular_velocity, h);
         update_derived(b);
     }
+    correct_joints(w);
 
     /* 6. relax: velocities without the position correction */
-    for (int it = 0; it < d->relax_iterations; it++) solve_contacts(w, 0);
+    for (int it = 0; it < d->relax_iterations; it++) {
+        solve_joints(w);
+        solve_contacts(w, 0);
+    }
+    for (int i = 0; i < w->joint_capacity; i++) {
+        f3_joint *j = &w->joints[i];
+        if (j->in_use && joint_awake(j)) f3__joint_finish(j);
+    }
 
     for (int i = 0; i < w->capacity; i++) {
         f3_body *b = &w->bodies[i];
@@ -853,6 +1006,7 @@ void f3_world_step(f3_world *world, float dt)
     st->awake_bodies = 0;
     for (int i = 0; i < world->capacity; i++)
         if (world->bodies[i].in_use && world->bodies[i].type == F3_DYNAMIC && world->bodies[i].awake) st->awake_bodies++;
+    st->joints = world->joint_count;
     st->pairs = world->pair_count;
     st->manifolds = world->manifolds.count;
     st->contacts = 0;

@@ -1,7 +1,7 @@
 /*
  * F3D tests: resting contacts, stacking, rolling and sliding against analytic results, restitution, momentum,
  * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
- * meshes, tunnelling, ray casts, sleeping, kinematic bodies and determinism.
+ * meshes, tunnelling, ray casts, sleeping, kinematic bodies, determinism, rotation locks and joints.
  */
 #include "f3d.h"
 
@@ -645,6 +645,393 @@ static void test_locked_tilted_inertia(void)
     f3_world_destroy(w);
 }
 
+/* ---- joints ----------------------------------------------------------------------------------------------- */
+
+static f3_body *add_free(f3_world *w, f3_shape shape, f3_vec3 p, f3_quat q)
+{
+    f3_body_def bd = f3_body_def_default();
+    bd.shape = shape;
+    bd.position = p;
+    bd.orientation = q;
+    bd.linear_damping = bd.angular_damping = 0.0f;
+    return f3_world_create_body(w, &bd);
+}
+
+static f3_joint *join(f3_world *w, f3_joint_type type, f3_body *a, f3_body *b, f3_vec3 anchor, f3_vec3 axis)
+{
+    f3_joint_def jd = f3_joint_def_default();
+    jd.type = type;
+    jd.a = a;
+    jd.b = b;
+    jd.anchor = anchor;
+    jd.axis = axis;
+    return f3_world_create_joint(w, &jd);
+}
+
+/* how far apart the joint's anchor points are on its two bodies */
+static float joint_gap(const f3_joint *j)
+{
+    f3_vec3 pa = j->a ? f3_body_to_world(j->a, j->local_anchor_a) : j->local_anchor_a;
+    f3_vec3 pb = f3_body_to_world(j->b, j->local_anchor_b);
+    return f3_len(f3_sub(pb, pa));
+}
+
+/* the mean time between upward crossings of zero of a sampled signal, 0 if fewer than two */
+typedef struct { float last, first_time, last_time; int crossings, started; } crossing_counter;
+
+static void count_crossing(crossing_counter *c, float value, float time)
+{
+    if (c->started && c->last < 0.0f && value >= 0.0f) {
+        float t = time - DT * value / (value - c->last);
+        if (!c->crossings) c->first_time = t;
+        c->last_time = t;
+        c->crossings++;
+    }
+    c->last = value;
+    c->started = 1;
+}
+
+static float mean_period(const crossing_counter *c)
+{
+    return c->crossings > 1 ? (c->last_time - c->first_time) / (float)(c->crossings - 1) : 0.0f;
+}
+
+/* a sphere on a ball joint to the world swings with the period of a physical pendulum, 2 pi sqrt(I / (m g L)) */
+static void test_pendulum(void)
+{
+    const float L = 1.0f, r = 0.1f, angle = 10.0f * DEG;
+    f3_world *w = new_world();
+    f3_vec3 pivot = f3_v3(0.0f, 3.0f, 0.0f);
+    f3_body *bob = add_free(w, f3_sphere(r), f3_add(pivot, f3_v3(L * sinf(angle), -L * cosf(angle), 0.0f)), f3_q_identity());
+    bob->can_sleep = 0;
+    f3_joint *j = join(w, F3_JOINT_BALL, NULL, bob, pivot, f3_v3_zero());
+    CHECK(j != NULL, "no joint");
+    crossing_counter c = { 0 };
+    float worst = 0.0f;
+    for (int i = 0; i < 600; i++) {
+        f3_world_step(w, DT);
+        count_crossing(&c, bob->position.x, (float)(i + 1) * DT);
+        worst = f3_maxf(worst, fabsf(f3_len(f3_sub(bob->position, pivot)) - L));
+    }
+    float inertia = 0.4f * r * r + L * L; /* about the pivot, per unit mass */
+    float expected = 2.0f * 3.14159265f * sqrtf(inertia / (9.81f * L)) * (1.0f + angle * angle / 16.0f);
+    float period = mean_period(&c);
+    CHECK(fabsf(period - expected) < 0.01f * expected, "pendulum period %.4f s, expected %.4f", period, expected);
+    CHECK(worst < 0.003f, "pendulum length changed by %.4f m", worst);
+    CHECK(fabsf(bob->position.z) < 1e-4f, "pendulum left its plane: z %.5f", bob->position.z);
+    f3_world_destroy(w);
+}
+
+/* 12 capsules on ball joints, hung from the world, swing down onto the ground and come to rest */
+static void test_chain(void)
+{
+    f3_world *w = new_world();
+    ground(w);
+    f3_joint *joints[12];
+    f3_body *link[12];
+    const float half = 0.15f, r = 0.05f, step = 2.0f * (half + r);
+    f3_quat flat = f3_q_axis_angle(f3_v3(0, 0, 1), 90.0f * DEG); /* capsule axis along x */
+    for (int i = 0; i < 12; i++) {
+        f3_body_def bd = f3_body_def_default();
+        bd.shape = f3_capsule(r, half);
+        bd.position = f3_v3(step * ((float)i + 0.5f), 2.0f, 0.0f);
+        bd.orientation = flat;
+        link[i] = f3_world_create_body(w, &bd);
+        joints[i] = join(w, F3_JOINT_BALL, i ? link[i - 1] : NULL, link[i], f3_v3(step * (float)i, 2.0f, 0.0f), f3_v3_zero());
+        /* links rub on each other: without it the hanging part swings for a minute */
+        f3_joint_set_motor(joints[i], 1, 0.0f, 0.5f);
+    }
+    float worst = 0.0f, lowest = 10.0f;
+    for (int s = 0; s < 600; s++) {
+        f3_world_step(w, DT);
+        for (int i = 0; i < 12; i++) {
+            worst = f3_maxf(worst, joint_gap(joints[i]));
+            lowest = f3_minf(lowest, link[i]->aabb_min.y);
+        }
+    }
+    CHECK(worst < 0.02f, "a chain joint opened %.4f m", worst);
+    CHECK(lowest > -0.03f, "the chain went %.3f m into the ground", -lowest);
+    CHECK(finite3(link[11]->position) && link[11]->position.y < 0.2f, "the chain's end should lie on the ground: y %.3f",
+          link[11]->position.y);
+    run(w, 10.0f);
+    CHECK(!link[0]->awake && !link[11]->awake, "the chain should fall asleep");
+    f3_world_destroy(w);
+}
+
+/* a door on a vertical hinge: it turns only about the hinge, does not sag, and the angle can be read back */
+static void test_hinge_door(void)
+{
+    f3_world *w = new_world();
+    f3_body *frame = add(w, F3_STATIC, f3_box(f3_v3(0.05f, 1.0f, 0.05f)), f3_v3(0.0f, 1.0f, 0.0f), f3_q_identity());
+    f3_body *door = add_free(w, f3_box(f3_v3(0.5f, 1.0f, 0.03f)), f3_v3(0.55f, 1.0f, 0.0f), f3_q_identity());
+    f3_joint *hinge = join(w, F3_JOINT_HINGE, frame, door, f3_v3(0.05f, 1.0f, 0.0f), f3_v3(0, 1, 0));
+    CHECK(hinge != NULL, "no hinge");
+    f3_body_apply_impulse(door, f3_v3(0.0f, 0.0f, -20.0f), f3_v3(1.0f, 1.5f, 0.0f));
+    float worst_gap = 0.0f, worst_tilt = 1.0f;
+    for (int i = 0; i < 60; i++) {
+        f3_world_step(w, DT);
+        worst_gap = f3_maxf(worst_gap, joint_gap(hinge));
+        worst_tilt = f3_minf(worst_tilt, axis_y(door).y);
+    }
+    f3_vec3 x = f3_rotate(door->orientation, f3_v3(1, 0, 0));
+    float angle = atan2f(-x.z, x.x);
+    float moment = door->inertia_local.y + door->mass * 0.5f * 0.5f, expected = 20.0f * 0.95f / moment * 1.0f;
+    CHECK(fabsf(angle - expected) < 0.01f * expected, "the door turned %.4f rad in 1 s, expected %.4f", angle, expected);
+    CHECK(fabsf(f3_joint_value(hinge) - angle) < 1e-3f, "hinge angle %.4f, the door turned %.4f", f3_joint_value(hinge), angle);
+    CHECK(worst_gap < 0.005f, "the hinge opened %.4f m", worst_gap);
+    CHECK(worst_tilt > 0.9995f, "the door tilted off its axis: up.y %.5f", worst_tilt);
+    f3_world_destroy(w);
+}
+
+/* a lever on a hinge: a motor holds it against gravity only with the torque that takes; limits stop it */
+static void test_hinge_motor_and_limits(void)
+{
+    f3_world *w = new_world();
+    f3_shape bar = f3_box(f3_v3(0.5f, 0.05f, 0.05f));
+    f3_body *held = add_free(w, bar, f3_v3(0.5f, 2.0f, 0.0f), f3_q_identity());
+    f3_body *weak = add_free(w, bar, f3_v3(0.5f, 2.0f, 2.0f), f3_q_identity());
+    f3_body *stopped = add_free(w, bar, f3_v3(0.5f, 2.0f, 4.0f), f3_q_identity());
+    f3_body *wheel = add_free(w, f3_box(f3_v3(0.3f, 0.3f, 0.1f)), f3_v3(0.0f, 2.0f, 6.0f), f3_q_identity());
+    float needed = held->mass * 9.81f * 0.5f; /* N m to hold a lever by its end */
+    f3_joint *h1 = join(w, F3_JOINT_HINGE, NULL, held, f3_v3(0.0f, 2.0f, 0.0f), f3_v3(0, 0, 1));
+    f3_joint *h2 = join(w, F3_JOINT_HINGE, NULL, weak, f3_v3(0.0f, 2.0f, 2.0f), f3_v3(0, 0, 1));
+    f3_joint *h3 = join(w, F3_JOINT_HINGE, NULL, stopped, f3_v3(0.0f, 2.0f, 4.0f), f3_v3(0, 0, 1));
+    f3_joint *h4 = join(w, F3_JOINT_HINGE, NULL, wheel, f3_v3(0.0f, 2.0f, 6.0f), f3_v3(0, 0, 1));
+    f3_joint_set_motor(h1, 1, 0.0f, needed * 1.2f);
+    f3_joint_set_motor(h2, 1, 0.0f, needed * 0.8f);
+    f3_joint_set_limit(h3, 1, -0.5f, 0.5f);
+    f3_joint_set_motor(h4, 1, 3.0f, 1000.0f);
+    /* a ball joint at the centre of a spinning sphere: its friction slows it by torque / I */
+    f3_body *ball = add_free(w, f3_sphere(0.3f), f3_v3(0.0f, 2.0f, 8.0f), f3_q_identity());
+    f3_joint *socket = join(w, F3_JOINT_BALL, NULL, ball, ball->position, f3_v3_zero());
+    float moment = ball->inertia_local.x;
+    f3_joint_set_motor(socket, 1, 0.0f, moment * 1.0f);
+    f3_vec3 spin = f3_scale(f3_normalize(f3_v3(1.0f, 2.0f, -1.0f)), 5.0f);
+    f3_body_set_velocity(ball, f3_v3_zero(), spin);
+    run(w, 1.0f);
+    CHECK(fabsf(f3_len(ball->angular_velocity) - 4.0f) < 0.02f, "ball joint friction left %.3f rad/s, expected 4",
+          f3_len(ball->angular_velocity));
+    CHECK(f3_dot(ball->angular_velocity, spin) > 0.9999f * f3_len(ball->angular_velocity) * 5.0f,
+          "ball joint friction turned the spin axis");
+    run(w, 1.0f);
+    CHECK(fabsf(f3_joint_value(h1)) < 0.01f, "a motor with 1.2x the torque let the lever drop to %.3f rad", f3_joint_value(h1));
+    CHECK(f3_joint_value(h2) < -1.0f, "a motor with 0.8x the torque held the lever at %.3f rad", f3_joint_value(h2));
+    CHECK(fabsf(f3_joint_value(h3) + 0.5f) < 0.02f, "the limit should stop the lever at -0.5 rad: %.3f", f3_joint_value(h3));
+    CHECK(fabsf(wheel->angular_velocity.z - 3.0f) < 0.01f, "the motor turns the wheel at %.3f rad/s, not 3",
+          wheel->angular_velocity.z);
+    CHECK(fabsf(h1->torque.z - needed) < 0.02f * needed, "the holding motor's torque %.2f N m, expected %.2f", h1->torque.z,
+          needed);
+    CHECK(fabsf(h1->force.y - held->mass * 9.81f) < 0.02f * held->mass * 9.81f, "the hinge carries %.2f N, the lever weighs %.2f",
+          h1->force.y, held->mass * 9.81f);
+    f3_world_destroy(w);
+}
+
+/* two boxes welded into an L fall onto the ground and land as one body */
+static void test_fixed(void)
+{
+    f3_world *w = new_world();
+    ground(w);
+    f3_quat tilt = f3_q_axis_angle(f3_v3(1, 0, 1), 25.0f * DEG);
+    f3_vec3 at = f3_v3(0.0f, 2.0f, 0.0f);
+    f3_body *a = add(w, F3_DYNAMIC, f3_box(f3_v3(0.6f, 0.1f, 0.1f)), at, tilt);
+    f3_body *b = add(w, F3_DYNAMIC, f3_box(f3_v3(0.1f, 0.4f, 0.1f)), f3_add(at, f3_rotate(tilt, f3_v3(0.5f, 0.5f, 0.0f))), tilt);
+    f3_joint *weld = join(w, F3_JOINT_FIXED, a, b, f3_add(at, f3_rotate(tilt, f3_v3(0.5f, 0.1f, 0.0f))), f3_v3_zero());
+    float worst_gap = 0.0f, worst_turn = 1.0f;
+    for (int i = 0; i < 240; i++) {
+        f3_world_step(w, DT);
+        worst_gap = f3_maxf(worst_gap, joint_gap(weld));
+        f3_quat rel = f3_q_mul(f3_q_conj(a->orientation), b->orientation);
+        worst_turn = f3_minf(worst_turn, fabsf(rel.w));
+    }
+    CHECK(worst_gap < 0.01f, "the weld opened %.4f m", worst_gap);
+    CHECK(worst_turn > cosf(0.5f * 1.0f * DEG), "the welded boxes turned %.2f degrees apart", 2.0f * acosf(worst_turn) / DEG);
+    CHECK(!a->awake && !b->awake, "the welded pair should come to rest and sleep");
+    CHECK(fabsf(a->position.y - 0.1f) < 0.02f, "the L should lie on its long arm: y %.3f", a->position.y);
+    f3_world_destroy(w);
+}
+
+/* a box on a sloping slider moves along it at g sin, a limit stops it, a motor lifts at its speed */
+static void test_slider(void)
+{
+    const float slope = 30.0f * DEG;
+    f3_world *w = new_world();
+    f3_vec3 down = f3_v3(cosf(slope), -sinf(slope), 0.0f);
+    f3_body *free_box = add_free(w, f3_box(f3_v3(0.2f, 0.2f, 0.2f)), f3_v3(0.0f, 5.0f, 0.0f), f3_q_identity());
+    f3_body *stopped = add_free(w, f3_box(f3_v3(0.2f, 0.2f, 0.2f)), f3_v3(0.0f, 5.0f, 2.0f), f3_q_identity());
+    f3_body *lift = add_free(w, f3_box(f3_v3(0.2f, 0.2f, 0.2f)), f3_v3(0.0f, 5.0f, 4.0f), f3_q_identity());
+    f3_joint *s1 = join(w, F3_JOINT_SLIDER, NULL, free_box, free_box->position, down);
+    f3_joint *s2 = join(w, F3_JOINT_SLIDER, NULL, stopped, stopped->position, down);
+    f3_joint *s3 = join(w, F3_JOINT_SLIDER, NULL, lift, lift->position, f3_v3(0, 1, 0));
+    f3_joint_set_limit(s2, 1, -1.0f, 1.0f);
+    f3_joint_set_motor(s3, 1, 0.5f, lift->mass * 9.81f * 2.0f);
+    f3_body_apply_impulse(free_box, f3_v3(0.0f, 0.0f, 5.0f), f3_add(free_box->position, f3_v3(0.2f, 0.2f, 0.0f)));
+    run(w, 1.0f);
+    float expected = 0.5f * 9.81f * sinf(slope);
+    CHECK(fabsf(f3_joint_value(s1) - expected) < 0.01f * expected, "slid %.3f m along the slider in 1 s, expected %.3f",
+          f3_joint_value(s1), expected);
+    f3_vec3 off = f3_sub(free_box->position, f3_scale(down, f3_joint_value(s1)));
+    CHECK(f3_len(f3_sub(off, f3_v3(0.0f, 5.0f, 0.0f))) < 0.005f, "the box left the slider's line by %.4f m",
+          f3_len(f3_sub(off, f3_v3(0.0f, 5.0f, 0.0f))));
+    CHECK(fabsf(free_box->orientation.w) > 0.99999f, "a box on a slider turned: w %.6f", free_box->orientation.w);
+    CHECK(fabsf(f3_joint_value(s2) - 1.0f) < 0.02f, "the limit should stop it at 1 m: %.3f", f3_joint_value(s2));
+    CHECK(fabsf(lift->linear_velocity.y - 0.5f) < 0.01f, "the lift moves at %.3f m/s, not 0.5", lift->linear_velocity.y);
+    f3_world_destroy(w);
+}
+
+/* a ball on a spring of f Hz bounces with that frequency about a stretch of g / (2 pi f)^2; damped, it rests there */
+static void test_spring(void)
+{
+    const float hz = 1.0f, omega = 2.0f * 3.14159265f * hz, sag = 9.81f / (omega * omega);
+    f3_world *w = new_world();
+    f3_vec3 top = f3_v3(0.0f, 5.0f, 0.0f), top2 = f3_v3(3.0f, 5.0f, 0.0f);
+    f3_body *ball = add_free(w, f3_sphere(0.1f), f3_v3(0.0f, 4.0f, 0.0f), f3_q_identity());
+    f3_body *damped = add_free(w, f3_sphere(0.1f), f3_v3(3.0f, 4.0f, 0.0f), f3_q_identity());
+    ball->can_sleep = 0;
+    f3_joint_def jd = f3_joint_def_default();
+    jd.type = F3_JOINT_DISTANCE;
+    jd.b = ball;
+    jd.anchor = top;
+    jd.anchor_b = ball->position;
+    jd.spring_hz = hz;
+    jd.spring_damping = 0.0f;
+    f3_joint *spring = f3_world_create_joint(w, &jd);
+    jd.b = damped;
+    jd.anchor = top2;
+    jd.anchor_b = damped->position;
+    jd.spring_damping = 1.0f;
+    f3_joint *critical = f3_world_create_joint(w, &jd);
+    CHECK(spring && fabsf(spring->length - 1.0f) < 1e-6f, "rest length %.4f, expected the 1 m between the anchors",
+          spring ? spring->length : 0.0f);
+    crossing_counter c = { 0 };
+    float longest = 0.0f;
+    for (int i = 0; i < 300; i++) {
+        f3_world_step(w, DT);
+        float stretch = f3_joint_value(spring) - 1.0f;
+        count_crossing(&c, stretch - sag, (float)(i + 1) * DT);
+        longest = f3_maxf(longest, stretch);
+    }
+    float period = mean_period(&c);
+    CHECK(fabsf(period - 1.0f / hz) < 0.02f / hz, "spring period %.4f s, expected %.4f", period, 1.0f / hz);
+    CHECK(fabsf(longest - 2.0f * sag) < 0.05f * 2.0f * sag, "the spring stretched to %.4f m, expected %.4f", longest,
+          2.0f * sag);
+    CHECK(fabsf(f3_joint_value(critical) - 1.0f - sag) < 0.01f * sag, "the damped spring rests stretched %.4f m, expected %.4f",
+          f3_joint_value(critical) - 1.0f, sag);
+    CHECK(fabsf(critical->force.y - damped->mass * 9.81f) < 0.01f * damped->mass * 9.81f,
+          "the spring holds the ball up with %.2f N, it weighs %.2f", critical->force.y, damped->mass * 9.81f);
+    f3_world_destroy(w);
+}
+
+/* a rope: slack, the ball falls freely; taut, it is held at the rope's length; a rigid rod keeps its length */
+static void test_rope_and_rod(void)
+{
+    f3_world *w = new_world();
+    f3_vec3 top = f3_v3(0.0f, 5.0f, 0.0f);
+    f3_body *ball = add_free(w, f3_sphere(0.1f), f3_v3(0.0f, 4.0f, 0.0f), f3_q_identity());
+    f3_body *rod_ball = add_free(w, f3_sphere(0.1f), f3_v3(2.0f, 5.0f, 0.0f), f3_q_identity());
+    f3_joint_def jd = f3_joint_def_default();
+    jd.type = F3_JOINT_DISTANCE;
+    jd.b = ball;
+    jd.anchor = top;
+    jd.anchor_b = ball->position;
+    jd.enable_limit = 1;
+    jd.lower = 0.0f;
+    jd.upper = 2.0f;
+    f3_joint *rope = f3_world_create_joint(w, &jd);
+    jd = f3_joint_def_default();
+    jd.type = F3_JOINT_DISTANCE;
+    jd.b = rod_ball;
+    jd.anchor = f3_v3(1.0f, 5.0f, 0.0f);
+    jd.anchor_b = rod_ball->position;
+    f3_joint *rod = f3_world_create_joint(w, &jd);
+    run(w, 0.3f);
+    CHECK(fabsf(ball->linear_velocity.y + 9.81f * 0.3f) < 0.05f, "a slack rope should let the ball fall: vy %.3f",
+          ball->linear_velocity.y);
+    float longest = 0.0f, rod_worst = 0.0f;
+    for (int i = 0; i < 240; i++) {
+        f3_world_step(w, DT);
+        longest = f3_maxf(longest, f3_joint_value(rope));
+        rod_worst = f3_maxf(rod_worst, fabsf(f3_joint_value(rod) - 1.0f));
+    }
+    CHECK(longest < 2.02f, "the rope stretched to %.3f m", longest);
+    CHECK(rod_worst < 0.005f, "the rod's length changed by %.4f m", rod_worst);
+    run(w, 6.0f);
+    CHECK(fabsf(ball->position.y - 3.0f) < 0.01f, "the ball should hang 2 m below: y %.3f", ball->position.y);
+    f3_world_destroy(w);
+}
+
+/* jointed bodies do not collide with each other unless asked to */
+static void test_collide_connected(void)
+{
+    f3_world_def wd = f3_world_def_default();
+    wd.gravity = f3_v3_zero();
+    f3_world *w = f3_world_create(&wd);
+    f3_body *a = add(w, F3_DYNAMIC, f3_box(f3_v3(0.5f, 0.5f, 0.5f)), f3_v3(0.0f, 0.0f, 0.0f), f3_q_identity());
+    f3_body *b = add(w, F3_DYNAMIC, f3_box(f3_v3(0.5f, 0.5f, 0.5f)), f3_v3(0.6f, 0.0f, 0.0f), f3_q_identity());
+    f3_body *c = add(w, F3_DYNAMIC, f3_box(f3_v3(0.5f, 0.5f, 0.5f)), f3_v3(0.0f, 0.0f, 5.0f), f3_q_identity());
+    f3_body *d = add(w, F3_DYNAMIC, f3_box(f3_v3(0.5f, 0.5f, 0.5f)), f3_v3(0.6f, 0.0f, 5.0f), f3_q_identity());
+    join(w, F3_JOINT_BALL, a, b, f3_v3(0.3f, 0.0f, 0.0f), f3_v3_zero());
+    f3_joint_def jd = f3_joint_def_default();
+    jd.type = F3_JOINT_DISTANCE;
+    jd.a = c;
+    jd.b = d;
+    jd.anchor = c->position;
+    jd.anchor_b = d->position;
+    jd.enable_limit = 1;
+    jd.upper = 10.0f;
+    jd.collide_connected = 1;
+    f3_world_create_joint(w, &jd);
+    f3_world_step(w, DT);
+    int count, ab = 0, cd = 0;
+    const f3_manifold *m = f3_world_manifolds(w, &count);
+    for (int i = 0; i < count; i++) {
+        if ((m[i].a == a && m[i].b == b) || (m[i].a == b && m[i].b == a)) ab++;
+        if ((m[i].a == c && m[i].b == d) || (m[i].a == d && m[i].b == c)) cd++;
+    }
+    CHECK(ab == 0, "bodies on a joint collided");
+    CHECK(cd == 1, "bodies with collide_connected did not collide");
+    run(w, 1.0f);
+    CHECK(f3_len(f3_sub(b->position, a->position)) < 0.61f, "the jointed boxes were pushed apart");
+    CHECK(d->position.x - c->position.x > 0.95f, "collide_connected boxes still overlap: %.3f apart", d->position.x - c->position.x);
+    f3_world_destroy(w);
+}
+
+/* a chain sleeps as one island, wakes as one, and destroying a link destroys its joints */
+static void test_joint_islands(void)
+{
+    f3_world *w = new_world();
+    f3_body *link[3];
+    f3_joint *joint[3];
+    for (int i = 0; i < 3; i++) {
+        link[i] = add(w, F3_DYNAMIC, f3_sphere(0.1f), f3_v3(0.0f, 4.0f - 0.5f * (float)(i + 1), 0.0f), f3_q_identity());
+        joint[i] = join(w, F3_JOINT_BALL, i ? link[i - 1] : NULL, link[i], f3_v3(0.0f, 4.0f - 0.5f * (float)i, 0.0f),
+                        f3_v3_zero());
+    }
+    run(w, 3.0f);
+    CHECK(!link[0]->awake && !link[2]->awake, "a hanging chain should sleep");
+    f3_body_apply_impulse(link[2], f3_v3(1.0f, 0.0f, 0.0f), link[2]->position);
+    f3_world_step(w, DT);
+    CHECK(link[0]->awake && link[1]->awake, "pushing the end should wake the whole chain");
+    CHECK(link[0]->linear_velocity.x > 0.0f, "the top link should move with the end");
+    f3_world_destroy_body(w, link[1]);
+    CHECK(f3_world_joint(w, joint[1]->index) == NULL && f3_world_joint(w, joint[2]->index) == NULL &&
+              f3_world_joint(w, joint[0]->index) == joint[0], "destroying a link should destroy its two joints only");
+    CHECK(f3_world_get_stats(w).joints == 3, "stats are from the last step");
+    run(w, 1.0f);
+    CHECK(f3_world_get_stats(w).joints == 1, "%d joints left, expected 1", f3_world_get_stats(w).joints);
+    CHECK(link[2]->position.y < 0.0f, "the end should fall once its link is gone: y %.3f", link[2]->position.y);
+    CHECK(fabsf(link[0]->position.y - 3.5f) < 0.01f, "the top link should still hang: y %.3f", link[0]->position.y);
+    f3_world_def wd = f3_world_def_default();
+    wd.max_joints = 1;
+    f3_world *small = f3_world_create(&wd);
+    f3_body *s = add(small, F3_DYNAMIC, f3_sphere(0.1f), f3_v3_zero(), f3_q_identity());
+    CHECK(join(small, F3_JOINT_HINGE, NULL, s, f3_v3_zero(), f3_v3_zero()) == NULL, "a hinge with no axis is invalid");
+    CHECK(join(small, F3_JOINT_BALL, s, s, f3_v3_zero(), f3_v3_zero()) == NULL, "a body cannot be joined to itself");
+    CHECK(join(small, F3_JOINT_BALL, NULL, s, f3_v3_zero(), f3_v3_zero()) != NULL, "the first joint should fit");
+    CHECK(join(small, F3_JOINT_BALL, NULL, s, f3_v3_zero(), f3_v3_zero()) == NULL, "a full world should refuse a joint");
+    f3_world_destroy(small);
+    f3_world_destroy(w);
+}
+
 int main(void)
 {
     struct { const char *name; void (*run)(void); } tests[] = {
@@ -670,6 +1057,16 @@ int main(void)
         { "capsule character with locked tilt", test_upright_capsule },
         { "sphere with locked rotation slides", test_locked_sphere_slides },
         { "one free axis on a tilted body", test_locked_tilted_inertia },
+        { "pendulum period (ball joint)", test_pendulum },
+        { "chain of 12 links onto the ground", test_chain },
+        { "door on a hinge", test_hinge_door },
+        { "hinge motor torque and limits", test_hinge_motor_and_limits },
+        { "fixed joint: welded L lands as one", test_fixed },
+        { "slider at g sin, limit and motor", test_slider },
+        { "spring frequency and sag", test_spring },
+        { "rope and rod", test_rope_and_rod },
+        { "jointed bodies do not collide", test_collide_connected },
+        { "joint islands, destroying a link", test_joint_islands },
     };
     int count = (int)(sizeof tests / sizeof tests[0]);
     for (int i = 0; i < count; i++) {

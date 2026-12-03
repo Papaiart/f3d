@@ -5,11 +5,12 @@
  *   - a terrain triangle mesh (the same vertices go to R3D for drawing and to F3D as a collision mesh)
  *   - spheres, boxes and capsules; a box pyramid, a tower, a ramp, steps and walls
  *   - a kinematic paddle sweeping through the middle
- *   - stencil shadows from the sun, sleeping bodies shown darker, contact points on request
+ *   - joints: a wrecking ball on a chain, a bridge of planks on hinges, a windmill turned by a hinge motor
+ *   - stencil shadows from the sun, sleeping bodies shown darker, contact points and joints on request
  *
  * Controls: left mouse drag a body, right mouse + WASD/QE fly, wheel moves a held body nearer or further,
  * Space shoot a ball, 1/2/3 drop a sphere/box/capsule, 4 rain, 5 pyramid, R reset, P pause, C contacts,
- * Z sleeping tint, H shadows, F1 panel, Esc quit.
+ * J joints, Z sleeping tint, H shadows, F1 panel, Esc quit.
  */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -263,15 +264,15 @@ static void make_terrain(void)
 
 static f3_world *world;
 static int body_color[MAX_BODIES];
-static f3_body *paddle, *held;
+static f3_body *paddle, *held, *wrecker;
 static f3_vec3 held_anchor; /* in the held body's frame */
 static float held_distance;
 static int spawn_counter;
 
 static struct {
-    int show_panel, paused, shadows, contacts, sleep_tint, paddle_on, vsync;
+    int show_panel, paused, shadows, contacts, sleep_tint, paddle_on, vsync, joints;
     float time_scale;
-} settings = { 1, 0, 1, 0, 1, 1, 1, 1.0f };
+} settings = { 1, 0, 1, 0, 1, 1, 1, 0, 1.0f };
 
 static f3_body *spawn(f3_body_type type, f3_shape shape, f3_vec3 p, f3_quat q, int color)
 {
@@ -326,6 +327,104 @@ static void pyramid(f3_vec3 base, int rows)
         }
 }
 
+/* a heavy ball on a chain of capsules, hung from the world beside the pyramid: drag it back and let go */
+static f3_body *wrecking_ball(f3_vec3 top, int links)
+{
+    const float r = 0.08f, half = 0.17f, step = 2.0f * (half + r);
+    f3_body *previous = NULL; /* the world */
+    for (int i = 0; i <= links; i++) {
+        f3_vec3 anchor = f3_v3(top.x, top.y - step * (float)i, top.z);
+        f3_body *b;
+        if (i < links) {
+            b = spawn(F3_DYNAMIC, f3_capsule(r, half), f3_v3(anchor.x, anchor.y - 0.5f * step, anchor.z), f3_q_identity(), GREY);
+        } else {
+            f3_body_def bd = f3_body_def_default();
+            bd.shape = f3_sphere(0.55f);
+            bd.position = f3_v3(anchor.x, anchor.y - 0.55f, anchor.z);
+            bd.density = 2000.0f;
+            b = f3_world_create_body(world, &bd);
+            if (b) { body_color[b->index] = 5; mesh_for(&bd.shape); }
+        }
+        if (!b) return NULL;
+        f3_joint_def jd = f3_joint_def_default();
+        jd.type = F3_JOINT_BALL;
+        jd.a = previous;
+        jd.b = b;
+        jd.anchor = anchor;
+        jd.enable_motor = 1;            /* links that rub: the swing dies down */
+        jd.max_motor_force = 2.0f;
+        f3_world_create_joint(world, &jd);
+        previous = b;
+    }
+    return previous;
+}
+
+/* planks on hinges, sagging between two posts */
+static void bridge(f3_vec3 left, f3_vec3 right, int planks, float slack)
+{
+    f3_body *post_a = spawn(F3_STATIC, f3_box(f3_v3(0.2f, 0.5f * left.y, 0.8f)), f3_v3(left.x - 0.2f, 0.5f * left.y, left.z),
+                            f3_q_identity(), GREY);
+    f3_body *post_b = spawn(F3_STATIC, f3_box(f3_v3(0.2f, 0.5f * right.y, 0.8f)), f3_v3(right.x + 0.2f, 0.5f * right.y, right.z),
+                            f3_q_identity(), GREY);
+    /* the hinges lie on a circular arc whose length is the span times slack: sin(t) / t = 1 / slack */
+    float half_span = 0.5f * (right.x - left.x), t = 0.5f;
+    for (int i = 0; i < 20; i++) t -= (sinf(t) - t / slack) / (cosf(t) - 1.0f / slack);
+    float radius = half_span / sinf(t);
+    f3_vec3 centre = f3_v3(0.5f * (left.x + right.x), left.y + radius * cosf(t), left.z);
+    f3_body *previous = post_a;
+    f3_vec3 p0 = left;
+    for (int i = 1; i <= planks; i++) {
+        float angle = -t + 2.0f * t * (float)i / (float)planks;
+        f3_vec3 p1 = i == planks ? right : f3_v3(centre.x + radius * sinf(angle), centre.y - radius * cosf(angle), centre.z);
+        f3_vec3 d = f3_sub(p1, p0);
+        f3_body *plank = spawn(F3_DYNAMIC, f3_box(f3_v3(0.5f * f3_len(d) - 0.01f, 0.05f, 0.6f)), f3_scale(f3_add(p0, p1), 0.5f),
+                               f3_q_axis_angle(f3_v3(0, 0, 1), atan2f(d.y, d.x)), i % 2 ? 1 : 2);
+        if (!plank) return;
+        f3_joint_def jd = f3_joint_def_default();
+        jd.type = F3_JOINT_HINGE;
+        jd.a = previous;
+        jd.b = plank;
+        jd.anchor = p0;
+        jd.axis = f3_v3(0, 0, 1);
+        f3_world_create_joint(world, &jd);
+        previous = plank;
+        p0 = p1;
+    }
+    f3_joint_def jd = f3_joint_def_default();
+    jd.type = F3_JOINT_HINGE;
+    jd.a = previous;
+    jd.b = post_b;
+    jd.anchor = right;
+    jd.axis = f3_v3(0, 0, 1);
+    f3_world_create_joint(world, &jd);
+}
+
+/* two blades welded into a cross, turned by a hinge motor on a tower */
+static void windmill(f3_vec3 hub)
+{
+    f3_body *tower = spawn(F3_STATIC, f3_box(f3_v3(0.15f, 0.5f * hub.y + 0.3f, 0.15f)),
+                           f3_v3(hub.x, 0.5f * hub.y + 0.3f, hub.z - 0.35f), f3_q_identity(), GREY);
+    f3_body *blade_a = spawn(F3_DYNAMIC, f3_box(f3_v3(1.4f, 0.15f, 0.06f)), hub, f3_q_identity(), 0);
+    f3_body *blade_b = spawn(F3_DYNAMIC, f3_box(f3_v3(0.15f, 1.4f, 0.06f)), hub, f3_q_identity(), 0);
+    if (!blade_a || !blade_b) return;
+    f3_joint_def jd = f3_joint_def_default();
+    jd.type = F3_JOINT_FIXED;
+    jd.a = blade_a;
+    jd.b = blade_b;
+    jd.anchor = hub;
+    f3_world_create_joint(world, &jd);
+    jd = f3_joint_def_default();
+    jd.type = F3_JOINT_HINGE;
+    jd.a = tower;
+    jd.b = blade_a;
+    jd.anchor = hub;
+    jd.axis = f3_v3(0, 0, 1);
+    jd.enable_motor = 1;
+    jd.motor_speed = -1.2f;
+    jd.max_motor_force = 3000.0f;
+    f3_world_create_joint(world, &jd);
+}
+
 static void reset_world(void)
 {
     held = NULL;
@@ -367,6 +466,11 @@ static void reset_world(void)
         spawn(F3_DYNAMIC, f3_capsule(0.2f, 0.6f), f3_v3(-6.0f + (float)(i % 3) * 0.5f, 0.3f + (float)(i / 3) * 0.45f, -3.0f),
               f3_q_axis_angle(f3_v3(1, 0, 0), PI * 0.5f), 3);
     for (int i = 0; i < 4; i++) spawn(F3_DYNAMIC, f3_sphere(0.35f), f3_v3(-8.0f, 3.0f + (float)i, 4.5f + (float)(i % 2) * 0.8f), f3_q_identity(), i);
+
+    /* joints: a wrecking ball beside the pyramid, a bridge of planks on hinges, a windmill turned by a motor */
+    wrecker = wrecking_ball(f3_v3(-4.6f, 7.0f, -6.5f), 8);
+    bridge(f3_v3(-3.0f, 1.5f, 8.5f), f3_v3(3.0f, 1.5f, 8.5f), 12, 1.04f);
+    windmill(f3_v3(6.0f, 2.6f, -7.2f));
 }
 
 /* ------------------------------------------------------------------------------------------------------------ */
@@ -508,6 +612,19 @@ static void render(void)
             }
         r3_draw_sprites(&ctx, contact_sprites, n, NULL, R3_BLEND_OPAQUE, 0);
     }
+    if (settings.joints) {
+        int capacity_j = f3_world_joint_capacity(world), n = 0;
+        for (int i = 0; i < capacity_j && n < 4096; i++) {
+            const f3_joint *j = f3_world_joint(world, i);
+            if (!j) continue;
+            r3_sprite *s = &contact_sprites[n++];
+            f3_vec3 p = f3_body_to_world(j->b, j->local_anchor_b);
+            s->position = r3_vec3_make(p.x, p.y, p.z);
+            s->size = 0.11f;
+            s->r = 60; s->g = 120; s->b = 255; s->a = 255;
+        }
+        r3_draw_sprites(&ctx, contact_sprites, n, NULL, R3_BLEND_OPAQUE, 0);
+    }
     if (held) {
         f3_vec3 p = f3_body_to_world(held, held_anchor);
         r3_sprite s = { r3_vec3_make(p.x, p.y, p.z), 0.12f, 255, 255, 255, 255 };
@@ -641,6 +758,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         case 'R': reset_world(); break;
         case 'P': settings.paused = !settings.paused; break;
         case 'C': settings.contacts = !settings.contacts; break;
+        case 'J': settings.joints = !settings.joints; break;
         case 'Z': settings.sleep_tint = !settings.sleep_tint; break;
         case 'H': settings.shadows = !settings.shadows; break;
         case 'V': settings.vsync = !settings.vsync; break;
@@ -774,12 +892,14 @@ static void draw_ui(double render_ms, double fps)
         r3_ui_label(&ui, "physics %.2f ms", physics_ms);
         r3_ui_label(&ui, "%d bodies, %d awake", st.bodies, st.awake_bodies);
         r3_ui_label(&ui, "%d pairs, %d contacts", st.pairs, st.contacts);
+        r3_ui_label(&ui, "%d joints", st.joints);
         r3_ui_label(&ui, "%dx%d, %d tris", width, height, triangles_drawn);
         r3_ui_checkbox(&ui, "Paused (P)", &settings.paused);
         if (r3_ui_checkbox(&ui, "Paddle", &settings.paddle_on) && paddle)
             f3_body_set_velocity(paddle, f3_v3_zero(), f3_v3(0.0f, settings.paddle_on ? 0.5f : 0.0f, 0.0f));
         r3_ui_checkbox(&ui, "Shadows (H)", &settings.shadows);
         r3_ui_checkbox(&ui, "Contacts (C)", &settings.contacts);
+        r3_ui_checkbox(&ui, "Joints (J)", &settings.joints);
         r3_ui_checkbox(&ui, "Sleep tint (Z)", &settings.sleep_tint);
         r3_ui_checkbox(&ui, "VSync (V)", &settings.vsync);
         r3_ui_slider(&ui, "Time", &settings.time_scale, 0.05f, 2.0f);
@@ -825,8 +945,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     camera_look_at(f3_v3(-3.0f, 7.0f, 14.0f), f3_v3(0.0f, 0.5f, -2.0f));
 
     /* f3d_demo --readme: no window. Renders the README pictures at 480x270 next to the exe: a rain of bodies and a
-       ball through the pyramid (readme_hero.bmp), the contact points once it has settled (readme_contacts.bmp) and
-       the sleeping bodies tinted dark (readme_sleep.bmp). */
+       ball through the pyramid (readme_hero.bmp), the contact points once it has settled (readme_contacts.bmp), the
+       sleeping bodies tinted dark (readme_sleep.bmp), and the joints: the wrecking ball (readme_wrecking.bmp) and
+       the bridge (readme_bridge.bmp). */
     if (strstr(command_line, "--readme")) {
         char folder[MAX_PATH], path[MAX_PATH + 64];
         GetModuleFileNameA(NULL, folder, MAX_PATH);
@@ -870,6 +991,28 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
             }
             f3_world_step(world, FIXED_DT);
         }
+        /* the joints, their anchors marked: the wrecking ball swung into the pyramid (readme_wrecking.bmp), and
+           bodies dropped on the bridge (readme_bridge.bmp) */
+        reset_world();
+        settings.joints = 1;
+        if (wrecker) f3_body_set_velocity(wrecker, f3_v3(8.0f, 0.0f, 0.0f), f3_v3_zero());
+        for (int i = 0; i < 6; i++) drop(i % 3, f3_v3(-2.0f + 0.8f * (float)i, 3.0f + 0.7f * (float)(i % 2), 8.5f));
+        for (int step = 0; step <= 75; step++) {
+            if (step == 40) {
+                camera_look_at(f3_v3(-1.5f, 3.4f, 0.5f), f3_v3(-2.8f, 1.9f, -6.5f));
+                render();
+                snprintf(path, sizeof path, "%s\\readme_wrecking.bmp", folder);
+                save_bmp_565(path, color_buffer, width, height);
+            }
+            if (step == 75) {
+                camera_look_at(f3_v3(1.0f, 3.3f, 14.0f), f3_v3(0.0f, 0.9f, 8.5f));
+                render();
+                snprintf(path, sizeof path, "%s\\readme_bridge.bmp", folder);
+                save_bmp_565(path, color_buffer, width, height);
+            }
+            f3_world_step(world, FIXED_DT);
+        }
+        settings.joints = 0;
         return 0;
     }
 
@@ -886,6 +1029,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         const int shots[3] = { 0, 90, 360 };
         int shot = 0;
         double total_ms = 0.0, worst_ms = 0.0;
+        float worst_gap = 0.0f;
         for (int step = 0; step <= 360; step++) {
             if (step == 60) rain();
             if (step == shots[shot]) {
@@ -901,9 +1045,17 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
             double ms = f3_world_get_stats(world).step_ms;
             total_ms += ms;
             if (ms > worst_ms) worst_ms = ms;
+            for (int i = 0; i < f3_world_joint_capacity(world); i++) {
+                const f3_joint *j = f3_world_joint(world, i);
+                if (!j) continue;
+                f3_vec3 pa = j->a ? f3_body_to_world(j->a, j->local_anchor_a) : j->local_anchor_a;
+                float gap = j->type == F3_JOINT_DISTANCE ? 0.0f : f3_len(f3_sub(f3_body_to_world(j->b, j->local_anchor_b), pa));
+                if (gap > worst_gap) worst_gap = gap;
+            }
         }
         if (log) {
             fprintf(log, "physics: %.3f ms per step on average, %.3f ms at worst\n", total_ms / 361.0, worst_ms);
+            fprintf(log, "joints: anchors %.1f mm apart at worst\n", worst_gap * 1000.0f);
             fclose(log);
         }
         return 0;

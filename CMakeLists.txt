@@ -24,7 +24,7 @@ function(f3d_warnings target)
     endif()
 endfunction()
 
-add_library(f3d STATIC f3d.h f3d_math.h f3d_internal.h f3d_world.c f3d_collide.c f3d_mesh.c)
+add_library(f3d STATIC f3d.h f3d_math.h f3d_internal.h f3d_world.c f3d_collide.c f3d_mesh.c f3d_joint.c)
 add_library(f3d::f3d ALIAS f3d)
 target_include_directories(f3d PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(f3d PUBLIC c_std_99)

@@ -45,4 +45,45 @@ void f3__collide(const f3_body *a, const f3_body *b, float margin, f3_manifold_l
 /* world bounds of a body's shape */
 void f3__shape_bounds(const f3_shape *shape, f3_vec3 position, f3_quat orientation, f3_vec3 *min, f3_vec3 *max);
 
+/* ---- the solver's building blocks, shared by contacts and joints ------------------------------------------ */
+
+/* 1 / the inverse mass two bodies have against an impulse along dir at ra, rb (0 when neither can move) */
+F3_INLINE float f3__effective_mass(const f3_body *a, const f3_body *b, f3_vec3 ra, f3_vec3 rb, f3_vec3 dir)
+{
+    f3_vec3 ca = f3_cross(ra, dir), cb = f3_cross(rb, dir);
+    float k = a->inv_mass + b->inv_mass + f3_dot(ca, f3_m3_mul(&a->inv_inertia_world, ca)) +
+              f3_dot(cb, f3_m3_mul(&b->inv_inertia_world, cb));
+    return k > 0.0f ? 1.0f / k : 0.0f;
+}
+
+/* p acts on b at rb, -p on a at ra; inverse masses of static and kinematic bodies are zero */
+F3_INLINE void f3__apply(f3_body *a, f3_body *b, f3_vec3 ra, f3_vec3 rb, f3_vec3 p)
+{
+    a->linear_velocity = f3_madd(a->linear_velocity, p, -a->inv_mass);
+    a->angular_velocity = f3_sub(a->angular_velocity, f3_m3_mul(&a->inv_inertia_world, f3_cross(ra, p)));
+    b->linear_velocity = f3_madd(b->linear_velocity, p, b->inv_mass);
+    b->angular_velocity = f3_add(b->angular_velocity, f3_m3_mul(&b->inv_inertia_world, f3_cross(rb, p)));
+}
+
+/* an angular impulse l on b, -l on a */
+F3_INLINE void f3__apply_angular(f3_body *a, f3_body *b, f3_vec3 l)
+{
+    a->angular_velocity = f3_sub(a->angular_velocity, f3_m3_mul(&a->inv_inertia_world, l));
+    b->angular_velocity = f3_add(b->angular_velocity, f3_m3_mul(&b->inv_inertia_world, l));
+}
+
+/* velocity of b's point at rb relative to a's point at ra */
+F3_INLINE f3_vec3 f3__relative_velocity(const f3_body *a, const f3_body *b, f3_vec3 ra, f3_vec3 rb)
+{
+    f3_vec3 va = f3_add(a->linear_velocity, f3_cross(a->angular_velocity, ra));
+    f3_vec3 vb = f3_add(b->linear_velocity, f3_cross(b->angular_velocity, rb));
+    return f3_sub(vb, va);
+}
+
+/* joints (f3d_joint.c). a is never NULL here: a joint to the world gets a static body at the origin. */
+void f3__joint_prepare(f3_joint *j, f3_body *a, f3_body *b, float h);
+void f3__joint_solve(f3_joint *j, f3_body *a, f3_body *b);
+void f3__joint_finish(f3_joint *j);
+void f3__joint_correct(f3_joint *j, f3_body *a, f3_body *b); /* moves the bodies; their derived data is stale after */
+
 #endif

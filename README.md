@@ -6,12 +6,13 @@
 ramp with four balls and a tower of planks](docs/images/hero.png)
 
 *A rain of 40 bodies over a terrain mesh while a heavy ball goes through the pyramid, drawn by the
-[R3D](https://github.com/Papaiart/r3d) software renderer at 480 x 270 (shown at 2x). With all 92 bodies in the
-scene a physics step takes 0.66 ms on average on one core of a desktop CPU. Rendered by `f3d_demo --readme`
-([demo/main.c](demo/main.c)).*
+[R3D](https://github.com/Papaiart/r3d) software renderer at 480 x 270 (shown at 2x). With all 118 bodies and 24
+joints in the scene a physics step takes 0.71 ms on average on one core of a desktop CPU. Rendered by
+`f3d_demo --readme` ([demo/main.c](demo/main.c)).*
 
 F3D simulates spheres, capsules and boxes that fall, roll, slide, stack and bounce, against each other and
-against triangle meshes. It needs only the C standard library, keeps no global state, and the same scene stepped
+against triangle meshes, and joins them with ball, hinge, slider, fixed and distance joints. It needs only the C
+standard library, keeps no global state, and the same scene stepped
 the same way gives the same result bit for bit. It draws nothing: read each body's position and orientation and
 draw it with whatever renderer you use.
 
@@ -25,6 +26,8 @@ draw it with whatever renderer you use.
 - Stable stacks: the push-out of overlapping bodies is taken back out of their velocities after it moved them
 - Speculative contacts as far out as a body can move in one substep, so fast bodies do not go through thin walls
 - Substeps, a sweep and prune broad phase, and islands that fall asleep and wake up together
+- Joints: **ball**, **hinge**, **slider**, **fixed** and **distance** (rod, rope or spring), with limits, motors and
+  friction, between two bodies or a body and the world
 - Static, kinematic and dynamic bodies; forces, impulses, ray casts, and rotation locked about chosen axes (characters)
 - A mesh takes positions with any stride and 16- or 32-bit indices, so a renderer's vertex array goes in as it is
 
@@ -34,7 +37,7 @@ draw it with whatever renderer you use.
 
 ## Getting started
 
-The sources can be dropped into any project: add the three `.c` files and include `f3d.h`. CMake is there for
+The sources can be dropped into any project: add the four `.c` files and include `f3d.h`. CMake is there for
 convenience:
 
 ```bash
@@ -53,10 +56,11 @@ target_link_libraries(my_game PRIVATE f3d::f3d)
 
 | Files | What they are |
 |---|---|
-| `f3d.h` | The API: shapes, bodies, the world, contacts, ray casts |
+| `f3d.h` | The API: shapes, bodies, joints, the world, contacts, ray casts |
 | `f3d_math.h` | Vectors, quaternions and 3x3 matrices, all `static inline` |
 | `f3d_world.c` | Bodies, the step (broad phase, solver, integration, sleeping) and ray casts |
 | `f3d_collide.c` | The narrow phase: contact manifolds for every pair of shapes |
+| `f3d_joint.c` | The joints: their velocity constraints and the position pass |
 | `f3d_mesh.c` | Triangle meshes and their bounding volume hierarchy (`f3d_internal.h` is private to the engine) |
 | `demo/main.c` | The Windows demo in the pictures, drawn with R3D |
 | `tests/test_f3d.c` | The tests, run by `ctest` |
@@ -131,6 +135,54 @@ f3_body_set_velocity(player, v, f3_v3_zero());
 
 `f3_body_set_rotation_lock(body, 0)` frees it again, for a character that falls over when it is hit.
 
+## Joints
+
+| The wrecking ball: 8 capsules and a ball on ball joints, swung into the pyramid | Bodies dropped on a bridge of 12 planks on hinges |
+|---|---|
+| ![A heavy ball on a chain breaking into a pyramid of boxes](docs/images/wrecking.png) | ![A sagging bridge of planks between two posts with boxes and spheres on it](docs/images/bridge.png) |
+
+A joint holds two bodies together, or a body to the world. It is made from where the bodies are now: the anchor
+and the axis are given in world space, and the joint keeps the bodies as they were at that moment.
+
+```c
+f3_joint_def jd = f3_joint_def_default();
+jd.type = F3_JOINT_HINGE;
+jd.a = frame;                                      /* the parent; NULL joins b to the world */
+jd.b = door;
+jd.anchor = f3_v3(0.05f, 1.0f, 0.0f);              /* world space, at the bodies' present poses */
+jd.axis = f3_v3(0, 1, 0);
+jd.enable_limit = 1;
+jd.lower = 0.0f;                                   /* radians, from the pose at creation */
+jd.upper = 1.8f;
+f3_joint *hinge = f3_world_create_joint(world, &jd);
+
+float angle = f3_joint_value(hinge);               /* how far the door is open */
+f3_joint_set_motor(hinge, 1, -1.0f, 50.0f);        /* close it at 1 rad/s, with at most 50 N m */
+```
+
+| Joint | Keeps | Limits, motor | Example |
+|---|---|---|---|
+| `F3_JOINT_BALL` | The anchor a single point on both bodies; turning is free | Friction: `enable_motor`, up to `max_motor_force` N m | Chain links, shoulders |
+| `F3_JOINT_HINGE` | The anchor, and turning only about `axis` | Angle in radians; motor in rad/s and N m | Doors, wheels, elbows |
+| `F3_JOINT_SLIDER` | No turning, moving only along `axis` | Travel in metres; motor in m/s and N | Pistons, drawers, lifts |
+| `F3_JOINT_FIXED` | Everything: the two move as one | | Welding bodies into one shape |
+| `F3_JOINT_DISTANCE` | `anchor` (on a) and `anchor_b` (on b) at `length` apart | A rope between `lower` and `upper`; `spring_hz` and `spring_damping` for a spring | Rods, ropes, suspension |
+
+`a` is the parent and `b` the child: `f3_joint_value` (the hinge angle, the slider's travel or the distance), the
+motor speed and the `force` and `torque` the joint put on its body in the last substep are all b's, relative to a.
+A hinge's limits are angles within -π..π. A motor with speed 0 and a small `max_motor_force` is friction in the
+joint. A spring's `spring_hz` is its frequency with the mass it moves, so a body hanging from one bounces at that
+frequency whatever it weighs. Two bodies on a joint do not collide with each other unless `collide_connected` is
+set. Bodies on joints sleep and wake up together, and destroying a body destroys its joints.
+
+**How joints are solved.** Joints are velocity constraints in the same sequential impulse passes as the contacts,
+warm started from the last step; the anchor point, the turning of a fixed joint or a slider and a hinge's two
+alignment rows are each solved as one 3 x 3 or 2 x 2 block. Unlike contacts they get no Baumgarte bias: after the
+bodies have moved, `joint_iterations` passes of non-linear Gauss-Seidel move and turn the bodies to take out what
+is left of each error, without touching their velocities. A joint therefore never turns its error into speed,
+and a 2800 kg ball swinging on a chain of 9 kg links (300 : 1) only opens its joints by up to 2 cm instead of
+throwing the chain around. Limits are speculative, like contacts: a joint may reach its limit in a substep and no further.
+
 ## Meshes
 
 ```c
@@ -181,13 +233,15 @@ from its own corrections. Bounces happen above `restitution_threshold` (1 m/s) o
 |---|---|---|
 | `substeps` | 2 | Steps of `dt / substeps` per `f3_world_step` |
 | `velocity_iterations`, `relax_iterations` | 8, 3 | Solver passes per substep |
+| `joint_iterations` | 4 | Position passes per substep that take the joints' errors out |
+| `max_bodies`, `max_joints` | 1024, 1024 | Made with the world; their addresses stay the same |
 | `contact_margin` | 0.02 | Speculative distance, metres |
 | `baumgarte`, `linear_slop`, `max_correction_velocity` | 0.2, 0.005, 3 | Push-out: fraction per step, allowed overlap, top speed |
 | `sleep_linear`, `sleep_angular`, `time_to_sleep` | 0.05, 0.08, 0.5 | Slower than this for this long and an island sleeps |
 
 ## Sleeping
 
-Bodies in contact form islands. An island falls asleep when every body in it has been slower than the sleep
+Bodies in contact or on a joint form islands. An island falls asleep when every body in it has been slower than the sleep
 thresholds for `time_to_sleep` seconds; a sleeping body costs nothing until something awake touches it, a moving
 kinematic body carries it, or its support is destroyed, and then its whole island wakes up. `can_sleep = 0` keeps
 a body (and its island) awake.
@@ -206,7 +260,9 @@ meshes through their hierarchy. `f3_body_raycast` tests a single body. The demo 
 ## Demo
 
 `f3d_demo` is a Win32 program drawn with R3D: a 64 x 64 terrain mesh with hills, walls, a ramp, steps, a pyramid,
-a tower of planks, capsules and a kinematic paddle sweeping through the middle.
+a tower of planks, capsules and a kinematic paddle sweeping through the middle, and joints: a wrecking ball on a
+chain beside the pyramid (drag it back and let go), a bridge of planks on hinges and a windmill whose two welded
+blades a hinge motor turns.
 
 | Key | Action |
 |---|---|
@@ -216,7 +272,7 @@ a tower of planks, capsules and a kinematic paddle sweeping through the middle.
 | 1 / 2 / 3 | Drop a sphere / box / capsule |
 | 4 / 5 | A rain of 40 bodies / a pyramid |
 | R / P | Reset / pause |
-| C / Z / H | Contact points / sleeping bodies darker / shadows |
+| C / J / Z / H | Contact points / joint anchors / sleeping bodies darker / shadows |
 | F1, Esc | Panel, quit |
 
 `f3d_demo --capture` steps the scene without a window and writes the physics timings to `capture.txt`;
@@ -224,7 +280,7 @@ a tower of planks, capsules and a kinematic paddle sweeping through the middle.
 
 ## Tests
 
-`ctest` runs one program of 22 tests. Where physics has a formula, the engine is held to it: a sphere rolls
+`ctest` runs one program of 32 tests. Where physics has a formula, the engine is held to it: a sphere rolls
 down a mesh ramp at 5/7 g sin θ, a box slides at g (sin θ - μ cos θ) and stays put when μ > tan θ, a ball bounces
 back to e² of its height, equal masses swap velocities in an elastic collision with the momentum kept, rolling
 resistance stops a ball where it should. The others check resting heights on boxes and across the seams of a
@@ -234,10 +290,21 @@ shape, sleeping and waking, a kinematic platform, that two runs of the same scen
 locked body does not turn: a capsule character stays upright against a wall and a push, a sphere that cannot roll
 slides down a ramp at g (sin θ - μ cos θ), and a tilted body turns about its one free axis with the moment it has there.
 
+The joints are held to formulas too: a ball on a ball joint swings with the period of a physical pendulum,
+2π √(I / m g L), a door on a hinge turns at the rate its moment about the hinge gives an impulse, a hinge motor
+holds a lever against gravity with 1.2 times the torque that takes and lets it drop with 0.8 times, and the
+torque and force it reports are the lever's moment and weight, a box on a sloping slider moves at g sin θ, a ball
+on a spring bounces at the spring's frequency about a sag of g / (2π f)², and ball joint friction slows a spinning
+ball by torque / I. The others check hinge and slider limits and motors, a chain of 12 links swinging onto the
+ground and falling asleep, two boxes welded into an L that land as one, a rope that is slack and then taut and a
+rod that keeps its length, that bodies on a joint do not collide unless asked to, and that a chain sleeps and
+wakes as one island and loses only the joints of a link that is destroyed.
+
 ## Limits
 
-No mesh against mesh (meshes are static or kinematic), one shape per body (no compounds), no joints, and nothing
-continuous for fast rotation beyond the speculative margin.
+No mesh against mesh (meshes are static or kinematic), one shape per body (no compounds), joints only between
+pairs of bodies (no motors on a ball joint, no cone or twist limits), and nothing continuous for fast rotation
+beyond the speculative margin.
 
 ## License and credit
 
