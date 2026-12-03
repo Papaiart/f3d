@@ -155,13 +155,57 @@ static int unit_mass(const f3_shape *s, float *mass, f3_vec3 *inertia)
 /* bodies                                                                                                       */
 /* ------------------------------------------------------------------------------------------------------------ */
 
+static float *m3_at(f3_mat3 *m, int row, int col)
+{
+    f3_vec3 *c = col == 0 ? &m->c0 : col == 1 ? &m->c1 : &m->c2;
+    return row == 0 ? &c->x : row == 1 ? &c->y : &c->z;
+}
+
+/*
+ * The inverse inertia of a body that can only turn about the free world axes: the world inertia tensor cut down
+ * to the free rows and columns and inverted there, zero along the locked axes. (Cutting down the inverse instead
+ * would be wrong for a tilted body whose free axes are not principal axes.)
+ */
+static f3_mat3 locked_inverse_inertia(const f3_mat3 *r, f3_vec3 inertia_local, int lock)
+{
+    f3_mat3 inertia = f3_m3_rotate_diagonal(r, inertia_local), inv;
+    memset(&inv, 0, sizeof inv);
+    int free_axes[3], n = 0;
+    for (int i = 0; i < 3; i++)
+        if (!(lock & (1 << i))) free_axes[n++] = i;
+    if (n == 1) {
+        int a = free_axes[0];
+        *m3_at(&inv, a, a) = 1.0f / *m3_at(&inertia, a, a);
+    } else if (n == 2) {
+        int a = free_axes[0], c = free_axes[1];
+        float iaa = *m3_at(&inertia, a, a), icc = *m3_at(&inertia, c, c), iac = *m3_at(&inertia, a, c);
+        float det = iaa * icc - iac * iac; /* > 0: a principal minor of a positive definite tensor */
+        *m3_at(&inv, a, a) = icc / det;
+        *m3_at(&inv, c, c) = iaa / det;
+        *m3_at(&inv, a, c) = *m3_at(&inv, c, a) = -iac / det;
+    }
+    return inv;
+}
+
+static f3_vec3 lock_angular(const f3_body *b, f3_vec3 w)
+{
+    if (b->type != F3_DYNAMIC) return w;
+    if (b->lock_rotation & F3_LOCK_ROTATION_X) w.x = 0.0f;
+    if (b->lock_rotation & F3_LOCK_ROTATION_Y) w.y = 0.0f;
+    if (b->lock_rotation & F3_LOCK_ROTATION_Z) w.z = 0.0f;
+    return w;
+}
+
 static void update_derived(f3_body *b)
 {
     b->orientation = f3_q_normalize(b->orientation);
     f3__shape_bounds(&b->shape, b->position, b->orientation, &b->aabb_min, &b->aabb_max);
     if (b->type == F3_DYNAMIC) {
         f3_mat3 r = f3_q_to_mat3(b->orientation);
-        b->inv_inertia_world = f3_m3_rotate_diagonal(&r, b->inv_inertia_local);
+        if (b->lock_rotation & F3_LOCK_ROTATION)
+            b->inv_inertia_world = locked_inverse_inertia(&r, b->inertia_local, b->lock_rotation);
+        else
+            b->inv_inertia_world = f3_m3_rotate_diagonal(&r, b->inv_inertia_local);
     } else {
         memset(&b->inv_inertia_world, 0, sizeof b->inv_inertia_world);
     }
@@ -186,7 +230,16 @@ void f3_body_set_velocity(f3_body *body, f3_vec3 linear, f3_vec3 angular)
 {
     if (body->type == F3_STATIC) return;
     body->linear_velocity = linear;
-    body->angular_velocity = angular;
+    body->angular_velocity = lock_angular(body, angular);
+    f3_body_wake(body);
+}
+
+void f3_body_set_rotation_lock(f3_body *body, int lock_rotation)
+{
+    body->lock_rotation = lock_rotation & F3_LOCK_ROTATION;
+    if (body->type != F3_DYNAMIC) return;
+    body->angular_velocity = lock_angular(body, body->angular_velocity);
+    update_derived(body);
     f3_body_wake(body);
 }
 
@@ -298,6 +351,7 @@ f3_body *f3_world_create_body(f3_world *world, const f3_body_def *def)
     b->angular_damping = def->angular_damping;
     b->rolling_resistance = def->rolling_resistance;
     b->gravity_scale = def->gravity_scale;
+    b->lock_rotation = def->lock_rotation & F3_LOCK_ROTATION;
     b->can_sleep = def->can_sleep;
     b->user = def->user;
     b->index = slot;
@@ -311,7 +365,7 @@ f3_body *f3_world_create_body(f3_world *world, const f3_body_def *def)
     }
     if (def->type != F3_STATIC) {
         b->linear_velocity = def->linear_velocity;
-        b->angular_velocity = def->angular_velocity;
+        b->angular_velocity = lock_angular(b, def->angular_velocity);
         b->awake = 1;
     }
     update_derived(b);
@@ -707,6 +761,7 @@ static void substep(f3_world *w, float h)
         b->angular_velocity = f3_madd(b->angular_velocity, f3_m3_mul(&b->inv_inertia_world, b->torque), h);
         b->linear_velocity = f3_scale(b->linear_velocity, 1.0f / (1.0f + h * b->linear_damping));
         b->angular_velocity = f3_scale(b->angular_velocity, 1.0f / (1.0f + h * b->angular_damping));
+        b->angular_velocity = lock_angular(b, b->angular_velocity); /* a value written straight into the field */
     }
 
     /* 2. pairs and contacts */

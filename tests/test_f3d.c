@@ -539,6 +539,112 @@ static void test_destroy_wakes(void)
     f3_world_destroy(w);
 }
 
+/* a capsule character: X and Z locked, walked into the corner of a box and pushed at the head, stays upright */
+static void test_upright_capsule(void)
+{
+    f3_world *w = new_world();
+    ground(w);
+    add(w, F3_STATIC, f3_box(f3_v3(1.0f, 0.5f, 1.0f)), f3_v3(1.6f, 0.5f, 0.6f), f3_q_identity());
+    f3_body_def bd = f3_body_def_default();
+    bd.shape = f3_capsule(0.4f, 0.5f);
+    bd.position = f3_v3(0.0f, 0.9f, 0.0f);
+    bd.lock_rotation = F3_LOCK_ROTATION_X | F3_LOCK_ROTATION_Z;
+    bd.can_sleep = 0;
+    f3_body *c = f3_world_create_body(w, &bd);
+    float lowest = 1.0f;
+    for (int i = 0; i < 180; i++) {
+        f3_vec3 v = c->linear_velocity;
+        v.x = 3.0f;
+        v.z = 1.5f;
+        f3_body_set_velocity(c, v, f3_v3(2.0f, c->angular_velocity.y, 2.0f)); /* x and z are thrown away */
+        if (i % 30 == 0) f3_body_apply_impulse(c, f3_v3(0.0f, 0.0f, 400.0f), f3_body_to_world(c, f3_v3(0.0f, 0.9f, 0.0f)));
+        f3_world_step(w, DT);
+        lowest = f3_minf(lowest, axis_y(c).y);
+    }
+    CHECK(lowest > 0.9999f, "locked capsule tilted: lowest up.y %.5f", lowest);
+    CHECK(c->angular_velocity.x == 0.0f && c->angular_velocity.z == 0.0f, "locked capsule turns about x or z: %g %g",
+          c->angular_velocity.x, c->angular_velocity.z);
+    CHECK(fabsf(c->position.y - 0.9f) < 0.03f, "capsule height %.3f, expected 0.9", c->position.y);
+    CHECK(c->position.x > 3.0f, "capsule did not get past the box: x %.3f", c->position.x);
+
+    /* still turns about Y: a torque gives it the angular acceleration of its own moment */
+    f3_body_set_velocity(c, f3_v3_zero(), f3_v3_zero());
+    c->angular_damping = 0.0f;
+    f3_body_apply_force(c, f3_v3(0.0f, 0.0f, -10.0f), f3_add(c->position, f3_v3(1.0f, 0.0f, 0.0f)));
+    f3_body_apply_force(c, f3_v3(0.0f, 0.0f, 10.0f), f3_sub(c->position, f3_v3(1.0f, 0.0f, 0.0f)));
+    f3_world_step(w, DT);
+    float expected = 20.0f / c->inertia_local.y * DT;
+    CHECK(fabsf(c->angular_velocity.y - expected) < 0.02f * expected, "yaw rate %.4f, expected %.4f", c->angular_velocity.y,
+          expected);
+
+    /* freed, it falls over */
+    f3_body_set_rotation_lock(c, 0);
+    f3_body_apply_impulse(c, f3_v3(0.0f, 0.0f, 400.0f), f3_body_to_world(c, f3_v3(0.0f, 0.9f, 0.0f)));
+    run(w, 3.0f);
+    CHECK(fabsf(axis_y(c).y) < 0.05f, "a freed capsule should fall over: up.y %.3f", axis_y(c).y);
+    f3_world_destroy(w);
+}
+
+/* a sphere that cannot turn slides down a ramp like a box, at g (sin - mu cos), instead of rolling */
+static void test_locked_sphere_slides(void)
+{
+    const float slope = 30.0f * DEG, mu = 0.3f;
+    f3_mesh *mesh = plane_mesh(8, 30.0f, slope);
+    f3_world *w = new_world();
+    f3_body_def bd = f3_body_def_default();
+    bd.type = F3_STATIC;
+    bd.shape = f3_mesh_shape(mesh);
+    bd.friction = mu;
+    f3_world_create_body(w, &bd);
+    f3_vec3 n = f3_v3(sinf(slope), cosf(slope), 0.0f);
+    bd = f3_body_def_default();
+    bd.shape = f3_sphere(0.5f);
+    bd.position = f3_scale(n, 0.5f);
+    bd.friction = mu;
+    bd.linear_damping = bd.angular_damping = 0.0f;
+    bd.rolling_resistance = 0.05f; /* with nothing to roll, its solver step must not divide by zero */
+    bd.lock_rotation = F3_LOCK_ROTATION;
+    f3_body *s = f3_world_create_body(w, &bd);
+    f3_vec3 start = s->position;
+    run(w, 1.0f);
+    float travelled = f3_len(f3_sub(s->position, start));
+    float expected = 0.5f * 9.81f * (sinf(slope) - mu * cosf(slope));
+    CHECK(fabsf(travelled - expected) < 0.08f * expected, "locked sphere slid %.3f m in 1 s, expected %.3f", travelled,
+          expected);
+    CHECK(f3_len2(s->angular_velocity) == 0.0f, "locked sphere turns: %g", f3_len(s->angular_velocity));
+    CHECK(fabsf(s->orientation.w) == 1.0f, "locked sphere's orientation changed: w %.6f", s->orientation.w);
+    f3_world_destroy(w);
+    f3_mesh_destroy(mesh);
+}
+
+/* one free axis that is not a principal axis of the tilted body: the moment about it is n.I.n, not 1 / n.I^-1.n */
+static void test_locked_tilted_inertia(void)
+{
+    f3_world_def wd = f3_world_def_default();
+    wd.gravity = f3_v3_zero();
+    f3_world *w = f3_world_create(&wd);
+    f3_body_def bd = f3_body_def_default();
+    bd.shape = f3_box(f3_v3(0.5f, 0.2f, 1.0f));
+    bd.orientation = f3_q_axis_angle(f3_v3(1, 0, 0), 30.0f * DEG);
+    bd.angular_damping = 0.0f;
+    bd.lock_rotation = F3_LOCK_ROTATION_X | F3_LOCK_ROTATION_Z;
+    f3_body *b = f3_world_create_body(w, &bd);
+    f3_vec3 local_y = f3_unrotate(b->orientation, f3_v3(0.0f, 1.0f, 0.0f));
+    float moment = local_y.x * local_y.x * b->inertia_local.x + local_y.y * local_y.y * b->inertia_local.y +
+                   local_y.z * local_y.z * b->inertia_local.z;
+    f3_body_apply_impulse(b, f3_v3(0.0f, 0.0f, -100.0f), f3_v3(1.0f, 0.0f, 0.0f)); /* 100 N m s about +Y */
+    float expected = 100.0f / moment;
+    CHECK(fabsf(b->angular_velocity.y - expected) < 1e-4f * expected, "yaw rate %.5f, expected %.5f", b->angular_velocity.y,
+          expected);
+    run(w, 1.0f);
+    /* turned about world Y by expected * 1 s, on top of the 30 degrees about X */
+    f3_quat back = f3_q_mul(f3_q_axis_angle(f3_v3(0, 1, 0), -expected), b->orientation);
+    f3_quat tilt = f3_q_axis_angle(f3_v3(1, 0, 0), 30.0f * DEG);
+    float match = fabsf(back.x * tilt.x + back.y * tilt.y + back.z * tilt.z + back.w * tilt.w);
+    CHECK(match > 0.99999f, "the body did not turn %.3f rad about world Y (match %.6f)", expected, match);
+    f3_world_destroy(w);
+}
+
 int main(void)
 {
     struct { const char *name; void (*run)(void); } tests[] = {
@@ -561,6 +667,9 @@ int main(void)
         { "kinematic platform", test_kinematic_platform },
         { "determinism", test_determinism },
         { "destroying a support wakes what rests on it", test_destroy_wakes },
+        { "capsule character with locked tilt", test_upright_capsule },
+        { "sphere with locked rotation slides", test_locked_sphere_slides },
+        { "one free axis on a tilted body", test_locked_tilted_inertia },
     };
     int count = (int)(sizeof tests / sizeof tests[0]);
     for (int i = 0; i < count; i++) {

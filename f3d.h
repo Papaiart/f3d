@@ -73,6 +73,19 @@ typedef enum {
     F3_DYNAMIC    /* moved by forces and contacts; cannot have a mesh shape */
 } f3_body_type;
 
+/*
+ * The world axes a dynamic body may not turn about, ORed together: its angular velocity keeps no component along
+ * them and nothing (contacts, forces, impulses) can give it one. F3_LOCK_ROTATION_X | F3_LOCK_ROTATION_Z keeps a
+ * standing capsule upright while it can still turn about Y (a character); F3_LOCK_ROTATION stops all turning.
+ * Moving is not affected.
+ */
+enum {
+    F3_LOCK_ROTATION_X = 1,
+    F3_LOCK_ROTATION_Y = 2,
+    F3_LOCK_ROTATION_Z = 4,
+    F3_LOCK_ROTATION = 7
+};
+
 typedef struct {
     f3_body_type type;
     f3_shape shape;
@@ -84,6 +97,7 @@ typedef struct {
     float linear_damping, angular_damping; /* fraction of the velocity lost per second */
     float rolling_resistance;   /* spheres and capsules: a torque of this * radius * contact force stops rolling */
     float gravity_scale;
+    int lock_rotation;          /* F3_LOCK_ROTATION_* flags, dynamic bodies */
     int can_sleep;
     void *user;
 } f3_body_def;
@@ -100,7 +114,8 @@ typedef struct f3_body {
     float mass, inv_mass;
     f3_vec3 inertia_local;      /* principal moments */
     f3_vec3 inv_inertia_local;
-    f3_mat3 inv_inertia_world;
+    f3_mat3 inv_inertia_world;  /* with the locked axes taken out */
+    int lock_rotation;
     float friction, restitution, linear_damping, angular_damping, rolling_resistance, gravity_scale;
     f3_vec3 force, torque;     /* accumulated by f3_body_apply_force, cleared every step */
     f3_vec3 aabb_min, aabb_max; /* world bounds, updated every step */
@@ -115,6 +130,7 @@ typedef struct f3_body {
 void f3_body_wake(f3_body *body);
 void f3_body_set_transform(f3_body *body, f3_vec3 position, f3_quat orientation);
 void f3_body_set_velocity(f3_body *body, f3_vec3 linear, f3_vec3 angular);
+void f3_body_set_rotation_lock(f3_body *body, int lock_rotation); /* F3_LOCK_ROTATION_* flags, 0 frees it */
 void f3_body_apply_force(f3_body *body, f3_vec3 force, f3_vec3 world_point);
 void f3_body_apply_impulse(f3_body *body, f3_vec3 impulse, f3_vec3 world_point);
 f3_vec3 f3_body_point_velocity(const f3_body *body, f3_vec3 world_point);

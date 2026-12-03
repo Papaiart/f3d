@@ -25,7 +25,7 @@ draw it with whatever renderer you use.
 - Stable stacks: the push-out of overlapping bodies is taken back out of their velocities after it moved them
 - Speculative contacts as far out as a body can move in one substep, so fast bodies do not go through thin walls
 - Substeps, a sweep and prune broad phase, and islands that fall asleep and wake up together
-- Static, kinematic and dynamic bodies; forces, impulses and ray casts
+- Static, kinematic and dynamic bodies; forces, impulses, ray casts, and rotation locked about chosen axes (characters)
 - A mesh takes positions with any stride and 16- or 32-bit indices, so a renderer's vertex array goes in as it is
 
 | Contact points while the pyramid falls (red touching, yellow speculative) | Six seconds later: the bodies that sleep are darker |
@@ -106,6 +106,30 @@ any time; change them through `f3_body_set_transform`, `f3_body_set_velocity`, `
 Mass and inertia come from the shape and `density`. Two bodies in contact use the geometric mean of their
 frictions and the larger of their restitutions and rolling resistances. Bodies are kept in an array of
 `max_bodies` made with the world, so a body's address stays the same until it is destroyed.
+
+## Locking rotation
+
+`lock_rotation` stops a dynamic body from turning about the world axes it names (`F3_LOCK_ROTATION_X`, `_Y`,
+`_Z`, or `F3_LOCK_ROTATION` for all three). Its angular velocity keeps no component along a locked axis, and
+contacts, forces and impulses cannot give it one; moving is not affected. About the free axes it turns with the
+moment of inertia it really has there, also when it is tilted. A character is a capsule that stays upright:
+
+```c
+f3_body_def bd = f3_body_def_default();
+bd.shape = f3_capsule(0.4f, 0.5f);
+bd.position = f3_v3(0, 0.9f, 0);
+bd.friction = 0.0f;                                /* slides along walls instead of sticking to them */
+bd.lock_rotation = F3_LOCK_ROTATION;               /* or _X | _Z to let it still turn about Y */
+bd.can_sleep = 0;
+f3_body *player = f3_world_create_body(world, &bd);
+
+/* each step: walk where the input says, keep the fall */
+f3_vec3 v = player->linear_velocity;
+v.x = walk.x; v.z = walk.z;
+f3_body_set_velocity(player, v, f3_v3_zero());
+```
+
+`f3_body_set_rotation_lock(body, 0)` frees it again, for a character that falls over when it is hit.
 
 ## Meshes
 
@@ -200,13 +224,15 @@ a tower of planks, capsules and a kinematic paddle sweeping through the middle.
 
 ## Tests
 
-`ctest` runs one program of 19 tests. Where physics has a formula, the engine is held to it: a sphere rolls
+`ctest` runs one program of 22 tests. Where physics has a formula, the engine is held to it: a sphere rolls
 down a mesh ramp at 5/7 g sin θ, a box slides at g (sin θ - μ cos θ) and stays put when μ > tan θ, a ball bounces
 back to e² of its height, equal masses swap velocities in an elastic collision with the momentum kept, rolling
 resistance stops a ball where it should. The others check resting heights on boxes and across the seams of a
 mesh, a stack of 8 boxes that stands and sleeps, capsules across capsules and on boxes, a tilted box landing on a
 face, 60 mixed bodies on a terrain mesh, bodies at 150 m/s against a thin box and a mesh, ray casts on every
-shape, sleeping and waking, a kinematic platform, and that two runs of the same scene give the same bits.
+shape, sleeping and waking, a kinematic platform, that two runs of the same scene give the same bits, and that a
+locked body does not turn: a capsule character stays upright against a wall and a push, a sphere that cannot roll
+slides down a ramp at g (sin θ - μ cos θ), and a tilted body turns about its one free axis with the moment it has there.
 
 ## Limits
 
