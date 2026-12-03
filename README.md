@@ -39,17 +39,22 @@ draw it with whatever renderer you use.
 
 ## Getting started
 
-The sources can be dropped into any project: add the five `.c` files and include `f3d.h`. CMake is there for
-convenience:
+The sources can be dropped into any project: add the five `.c` files and include `f3d.h`. Any C99 compiler
+will do (on Linux and macOS link with `-lm`). CMake is there for convenience:
 
 ```bash
 cmake -S . -B build
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
-build/Release/f3d_demo.exe            # Windows; needs R3D next to this folder (R3D_ROOT)
+build/Release/f3d_demo.exe            # Windows only, see below
 ```
 
-As a git submodule of your project:
+The demo is a Win32 program drawn with [R3D](https://github.com/Papaiart/r3d): CMake downloads it the first time
+it configures (a fixed commit, checked against its hash), so the first configure needs the internet. To build it
+from a copy of R3D you already have, pass `-DFETCHCONTENT_SOURCE_DIR_R3D=path/to/r3d`; to leave the demo out,
+`-DF3D_BUILD_DEMO=OFF`.
+
+As a git submodule of your project (the demo and the tests are left out, and nothing is downloaded):
 
 ```cmake
 add_subdirectory(f3d)

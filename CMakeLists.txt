@@ -10,10 +10,14 @@ project(F3D
 #   cmake --build build --config Release
 #   ctest --test-dir build -C Release --output-on-failure
 #   build/Release/f3d_demo.exe            (Windows: the R3D-rendered test scene)
+#
+# The demo is drawn with R3D, which CMake downloads the first time it configures (the commit below, checked
+# against its hash). To build it from a copy you already have instead: -DFETCHCONTENT_SOURCE_DIR_R3D=path/to/r3d
 
 option(F3D_BUILD_TESTS "Build the test program and register it with CTest" ${PROJECT_IS_TOP_LEVEL})
 option(F3D_BUILD_DEMO "Build f3d_demo, a Win32 scene drawn with the R3D software renderer" ${PROJECT_IS_TOP_LEVEL})
-set(R3D_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../r3d_" CACHE PATH "Folder of the R3D engine (the one with r3d.h), for the demo")
+set(F3D_R3D_COMMIT e89e4a4e6a9137475d5e539f1774ced8ffddeeee)
+set(F3D_R3D_SHA256 65afce1ef5474c6f7d53a5977edac309013cf0eb2258b6b122d81c0dcdf105a4)
 
 function(f3d_warnings target)
     if(MSVC)
@@ -42,13 +46,17 @@ if(F3D_BUILD_TESTS)
 endif()
 
 if(F3D_BUILD_DEMO AND WIN32)
-    if(EXISTS "${R3D_ROOT}/r3d.h")
-        add_subdirectory(${R3D_ROOT} r3d) # as a subproject R3D builds only its libraries
-        add_executable(f3d_demo WIN32 demo/main.c)
-        target_link_libraries(f3d_demo PRIVATE f3d r3d::r3d user32 gdi32 dwmapi)
-        target_include_directories(f3d_demo PRIVATE ${R3D_ROOT}/support) # r3d_bmp.h for --capture
-        f3d_warnings(f3d_demo)
-    else()
-        message(WARNING "R3D not found at ${R3D_ROOT}: f3d_demo is not built (set R3D_ROOT)")
+    include(FetchContent)
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW) # extracted files get the time they were extracted
     endif()
+    FetchContent_Declare(r3d
+        URL https://github.com/Papaiart/r3d/archive/${F3D_R3D_COMMIT}.zip
+        URL_HASH SHA256=${F3D_R3D_SHA256}
+    )
+    FetchContent_MakeAvailable(r3d) # as a subproject R3D builds only its libraries
+    add_executable(f3d_demo WIN32 demo/main.c)
+    target_link_libraries(f3d_demo PRIVATE f3d r3d::r3d user32 gdi32 dwmapi)
+    target_include_directories(f3d_demo PRIVATE ${r3d_SOURCE_DIR}/support) # r3d_bmp.h for --capture
+    f3d_warnings(f3d_demo)
 endif()

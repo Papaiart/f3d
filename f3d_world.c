@@ -2,6 +2,9 @@
  * F3D physics engine - bodies, the world step (broad phase, contacts, solver, integration, sleeping) and ray casts.
  * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
  */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 199309L /* clock_gettime in C99, for timing the step */
+#endif
 #include "f3d_internal.h"
 
 #include <float.h>
@@ -1107,11 +1110,20 @@ static void substep(f3_world *w, float h)
     }
 }
 
+/* for f3_world_stats.step_ms only: timespec_get where there is C11 (or MSVC), the POSIX clock in C99, else clock() */
 static double seconds_now(void)
 {
+#if defined(TIME_UTC) && (defined(_MSC_VER) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L))
     struct timespec ts;
     timespec_get(&ts, TIME_UTC);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#else
+    return (double)clock() / (double)CLOCKS_PER_SEC;
+#endif
 }
 
 void f3_world_step(f3_world *world, float dt)
