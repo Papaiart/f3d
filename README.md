@@ -331,8 +331,15 @@ blades a hinge motor turns. A car with a cabin welded on stands in front of the 
 brakes that reverse once it has stopped, Ackermann steering that turns less at speed, and a handbrake on the rear
 wheels.
 
+It opens with a tour of about a minute: a camera flies through the scene, and things happen in it. First the
+car jumps off the ramp. Then come a rain of bodies, the wrecking ball through the pyramid, a heavy ball through the
+tower, bodies on the bridge and on the windmill. It ends rising over the scene as it falls asleep. It has captions
+and black bars, and is made to be recorded as a video. Any key or mouse button takes the scene over from where the
+tour has got to; T plays it again.
+
 | Key | Action |
 |---|---|
+| T | Play the tour again |
 | Arrows, B | Drive the car, handbrake |
 | F | Follow the car with the camera |
 | Left mouse | Pick up and drag a body (the wheel moves it nearer or further) |
@@ -345,7 +352,10 @@ wheels.
 | F1, Esc | Panel, quit |
 
 `f3d_demo --capture` steps the scene without a window and writes the physics timings to `capture.txt`;
-`f3d_demo --readme` renders the pictures above.
+`f3d_demo --readme` renders the pictures above. `f3d_demo --frames [--fps N]` plays the tour without a window and
+saves it frame by frame, N a second (60 unless given), at 1280 x 720 to `framesrame_<n>.bmp` next to the exe.
+A video made from them is smooth however fast the computer is, for example with
+`ffmpeg -framerate 60 -i frames/frame_%05d.bmp -pix_fmt yuv420p tour.mp4`. `--small` makes them 480 x 270.
 
 ## Tests
 

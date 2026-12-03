@@ -9,6 +9,9 @@
  *   - a car on four ray cast wheels, with a cabin welded on, in front of the ramp
  *   - stencil shadows from the sun, sleeping bodies shown darker, contact points and joints on request
  *
+ * It opens with a tour, a camera flying through the scene while things happen in it; any key or mouse button takes
+ * over, T plays it again.
+ *
  * Controls: left mouse drag a body, right mouse + WASD/QE fly, wheel moves a held body nearer or further,
  * arrows drive the car, B handbrake, F follow the car, Space shoot a ball, 1/2/3 drop a sphere/box/capsule,
  * 4 rain, 5 pyramid, R reset, P pause, C contacts, J joints, Z sleeping tint, H shadows, F1 panel, Esc quit.
@@ -388,7 +391,7 @@ static f3_body *wrecking_ball(f3_vec3 top, int links)
             f3_body_def bd = f3_body_def_default();
             bd.shape = f3_sphere(0.55f);
             bd.position = f3_v3(anchor.x, anchor.y - 0.55f, anchor.z);
-            bd.density = 2000.0f;
+            bd.density = 4000.0f;
             b = f3_world_create_body(world, &bd);
             if (b) { body_color[b->index] = 5; mesh_for(&bd.shape); }
         }
@@ -518,13 +521,13 @@ static f3_vehicle *spawn_car(f3_vec3 at, float heading)
     return f3_world_create_vehicle(world, &vd);
 }
 
-/* the arrows: throttle (or brake, then reverse), steering that turns at a steady rate and less at speed (inner
-   front wheel more, Ackermann), B the handbrake on the rear wheels; four-wheel drive, 40 % front */
-static void drive_car(float dt)
+/* throttle 1 forward (the tour goes over 1 for a run at the ramp), -1 brake and then reverse; turn 1 left, -1 right, the steering following it at a steady
+   rate and turning less at speed (the inner front wheel more, Ackermann); the handbrake on the rear wheels.
+   Four-wheel drive, 40 % front. */
+static void drive_car(float throttle, float turn, int handbrake, float dt)
 {
     if (!car) return;
     float speed = f3_vehicle_speed(car);
-    float turn = (float)(key_held[VK_LEFT] - key_held[VK_RIGHT]);
     float step = 3.0f * dt;
     car_steering += f3_clampf(turn - car_steering, -step, step);
     float lock = 0.6f / (1.0f + 0.08f * fabsf(speed)), angle = car_steering * lock;
@@ -538,18 +541,25 @@ static void drive_car(float dt)
     car->wheels[0].steering = sign * (angle > 0.0f ? inner : outer); /* the left wheel is inside a left turn */
     car->wheels[1].steering = sign * (angle > 0.0f ? outer : inner);
 
-    float throttle = (float)(key_held[VK_UP] - key_held[VK_DOWN]), drive = 0.0f, brake = 0.0f;
+    float drive = 0.0f, brake = 0.0f;
     if (throttle > 0.0f) {
-        if (speed < -0.5f) brake = 3000.0f; else drive = 1.0f;
+        if (speed < -0.5f) brake = 3000.0f; else drive = throttle;
     } else if (throttle < 0.0f) {
-        if (speed > 0.5f) brake = 3000.0f; else drive = -0.6f;
+        if (speed > 0.5f) brake = 3000.0f; else drive = 0.6f * throttle;
     }
     float torque = 2000.0f * drive * f3_maxf(1.0f - fabsf(speed) / 24.0f, 0.0f);
     for (int i = 0; i < 4; i++) {
         car->wheels[i].drive_torque = torque * (i < 2 ? 0.2f : 0.3f);
         car->wheels[i].brake_torque = brake * (i < 2 ? 0.6f : 0.4f);
     }
-    if (key_held['B']) car->wheels[2].brake_torque = car->wheels[3].brake_torque = 4000.0f;
+    if (handbrake) car->wheels[2].brake_torque = car->wheels[3].brake_torque = 4000.0f;
+}
+
+/* the arrows and B */
+static void drive_car_by_keys(float dt)
+{
+    drive_car((float)(key_held[VK_UP] - key_held[VK_DOWN]), (float)(key_held[VK_LEFT] - key_held[VK_RIGHT]),
+              key_held['B'], dt);
 }
 
 static void reset_world(void)
@@ -597,7 +607,7 @@ static void reset_world(void)
     for (int i = 0; i < 4; i++) spawn(F3_DYNAMIC, f3_sphere(0.35f), f3_v3(-8.0f, 3.0f + (float)i, i % 2 ? 6.6f : 3.4f), f3_q_identity(), i);
 
     /* joints: a wrecking ball beside the pyramid, a bridge of planks on hinges, a windmill turned by a motor */
-    wrecker = wrecking_ball(f3_v3(-4.6f, 7.0f, -6.5f), 8);
+    wrecker = wrecking_ball(f3_v3(-2.3f, 7.5f, -6.5f), 8);
     bridge(f3_v3(-3.0f, 1.5f, 8.5f), f3_v3(3.0f, 1.5f, 8.5f), 12, 1.04f);
     windmill(f3_v3(6.0f, 2.6f, -7.2f));
 
@@ -799,6 +809,226 @@ static void render(void)
 }
 
 /* ------------------------------------------------------------------------------------------------------------ */
+/* the tour: a camera flies through the scene while things happen in it, made to be recorded as a video         */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+/* Everything is timed in screen seconds from the reset and stepped in fixed steps of 1/60 s, so the tour is the
+   same every time it plays. In slow motion a step moves the physics on by less than 1/60 s. */
+#define TOUR_LENGTH 63.5f
+
+typedef struct { float begin, end; const char *title, *subtitle; } tour_caption;
+
+static const tour_caption tour_captions[] = {
+    { 1.6f, 6.4f, "F3D", "A rigid body physics engine in C99" },
+    { 7.8f, 13.6f, "Vehicles", "Ray cast wheels, suspension, tyre grip" },
+    { 16.2f, 21.8f, "Collisions", "Spheres, boxes and capsules on a triangle mesh" },
+    { 23.4f, 30.0f, "Joints", "A 2.8 t ball on a chain of ball joints" },
+    { 32.0f, 37.4f, "Contacts", "Stacks, friction, speculative contacts" },
+    { 39.0f, 44.6f, "Hinges", "A bridge of twelve planks" },
+    { 46.4f, 51.0f, "Motors", "A hinge motor turns two welded blades" },
+    { 53.0f, 57.4f, "Sleeping", "Islands at rest cost nothing" },
+    { 58.6f, 62.6f, "F3D", "github.com/Papaiart/f3d" },
+};
+#define TOUR_CAPTIONS (int)(sizeof tour_captions / sizeof tour_captions[0])
+
+/* where each shot starts; the camera cuts there */
+static const float tour_cuts[] = { 0.0f, 7.0f, 9.1f, 11.4f, 15.0f, 22.5f, 31.0f, 38.0f, 45.5f, 51.5f };
+#define TOUR_SHOTS (int)(sizeof tour_cuts / sizeof tour_cuts[0])
+
+/* the car's inputs from these times on */
+static const struct { float at, throttle, turn; int handbrake; } tour_inputs[] = {
+    { 0.0f, 0.0f, 0.0f, 0 },
+    { 7.3f, 1.6f, 0.0f, 0 },
+    { 12.3f, -1.0f, -0.6f, 0 },
+    { 13.5f, 0.0f, 0.0f, 1 },
+};
+#define TOUR_INPUTS (int)(sizeof tour_inputs / sizeof tour_inputs[0])
+
+static struct {
+    int active, step, shot;
+    f3_vec3 look; /* where the camera looks, eased towards the car in the shots that follow it */
+} tour;
+
+static int tour_at(float seconds) { return tour.step == (int)(seconds / FIXED_DT + 0.5f); }
+
+static float ease(float u)
+{
+    u = f3_clampf(u, 0.0f, 1.0f);
+    return u * u * (3.0f - 2.0f * u);
+}
+
+/* 0 before a, 1 after b, eased in between */
+static float between(float t, float a, float b) { return ease((t - a) / (b - a)); }
+
+/* scale from a to b, 1 elsewhere, eased over 0.4 s at either end */
+static float slow_motion(float t, float a, float b, float scale)
+{
+    float in = between(t, a - 0.4f, a) * (1.0f - between(t, b, b + 0.4f));
+    return 1.0f - (1.0f - scale) * in;
+}
+
+static float tour_time_scale(float t)
+{
+    float s = slow_motion(t, 9.5f, 11.3f, 0.35f);           /* the car in the air */
+    s = f3_minf(s, slow_motion(t, 25.6f, 27.6f, 0.3f));     /* the pyramid coming apart */
+    s = f3_minf(s, slow_motion(t, 31.7f, 33.2f, 0.25f));    /* the ball goes through the tower */
+    return s;
+}
+
+/* a heavy ball from from that reaches to in seconds, gravity included */
+static void tour_fire(f3_vec3 from, f3_vec3 to, float seconds)
+{
+    f3_body_def bd = f3_body_def_default();
+    bd.shape = f3_sphere(0.35f);
+    bd.position = from;
+    bd.linear_velocity = f3_add(f3_scale(f3_sub(to, from), 1.0f / seconds), f3_v3(0.0f, 0.5f * 9.81f * seconds, 0.0f));
+    bd.density = 6000.0f;
+    bd.rolling_resistance = 0.05f;
+    f3_body *ball = f3_world_create_body(world, &bd);
+    if (ball) {
+        body_color[ball->index] = 5;
+        mesh_for(&bd.shape);
+    }
+}
+
+/* one step of the tour: what happens now, the car's inputs, the physics */
+static void tour_step(void)
+{
+    float t = (float)tour.step * FIXED_DT;
+    if (tour_at(15.3f)) /* a rain over the paddle, long after the car has gone */
+        for (int i = 0; i < 40; i++) drop(i % 3, f3_v3(frand(-2.5f, 3.0f), 6.0f + frand(0.0f, 8.0f), frand(-2.5f, 2.5f)));
+    if (tour_at(22.6f) && wrecker) f3_body_set_velocity(wrecker, f3_v3(-8.5f, 0.0f, 0.0f), f3_v3_zero()); /* back, and then in */
+    if (tour_at(31.4f)) tour_fire(f3_v3(7.0f, 2.4f, 9.0f), f3_v3(7.0f, 1.4f, -2.0f), 0.45f);
+    if (tour_at(38.6f))
+        for (int i = 0; i < 6; i++) drop(i % 3, f3_v3(-2.0f + 0.8f * (float)i, 3.0f + 0.7f * (float)(i % 2), 8.5f));
+    if (tour_at(45.9f))
+        for (int i = 0; i < 5; i++) drop(i % 2 ? 0 : 1, f3_v3(4.9f + 0.55f * (float)i, 6.0f + 0.9f * (float)i, -7.2f));
+
+    int k = 0;
+    while (k + 1 < TOUR_INPUTS && t >= tour_inputs[k + 1].at) k++;
+    float h = FIXED_DT * tour_time_scale(t);
+    drive_car(tour_inputs[k].throttle, tour_inputs[k].turn, tour_inputs[k].handbrake, h);
+    f3_world_step(world, h);
+    tour.step++;
+}
+
+static void tour_start(void)
+{
+    reset_world();
+    tour.active = 1;
+    tour.step = 0;
+    tour.shot = -1;
+    settings.contacts = settings.joints = 0;
+}
+
+static void tour_stop(void)
+{
+    if (!tour.active) return;
+    tour.active = 0;
+    settings.sleep_tint = 1;
+}
+
+static f3_vec3 orbit(f3_vec3 centre, float radius, float rise, float angle)
+{
+    return f3_add(centre, f3_v3(radius * sinf(angle), rise, radius * cosf(angle)));
+}
+
+/* the camera at screen time t, dt after the last call */
+static void tour_camera(float t, float dt)
+{
+    int shot = 0;
+    while (shot + 1 < TOUR_SHOTS && t >= tour_cuts[shot + 1]) shot++;
+    float u = t - tour_cuts[shot];
+    int cut = shot != tour.shot;
+    tour.shot = shot;
+    settings.sleep_tint = shot == TOUR_SHOTS - 1; /* the last shot shows the islands asleep */
+
+    f3_vec3 eye, look;
+    int track = 0; /* follow the car: turn towards it smoothly, the way a camera operator would */
+    switch (shot) {
+    case 0: /* the whole scene from high up, coming down */
+        eye = orbit(f3_v3(0.0f, 0.0f, -1.0f), 27.0f - 6.0f * between(u, 0, 7), 15.0f - 6.0f * between(u, 0, 7),
+                    0.95f - 0.75f * u / 7.0f);
+        look = f3_v3(0.0f, 1.0f, -2.0f);
+        break;
+    case 1: /* low, ahead of the car, as it sets off for the ramp and goes by */
+        eye = f3_v3(-6.8f, 2.9f, 8.6f);
+        look = car ? car->chassis->position : f3_v3(2.5f, 0.8f, 5.0f);
+        track = 1;
+        break;
+    case 2: /* from the side as it leaves the ramp */
+        eye = f3_v3(-12.0f, 2.2f, -3.0f);
+        look = car ? f3_add(car->chassis->position, f3_v3(0.0f, -0.3f, 0.0f)) : f3_v3(-10.0f, 2.0f, 5.0f);
+        track = 1;
+        break;
+    case 3: /* ahead of where it lands, as it comes down and skids to a stop */
+        eye = f3_v3(-23.0f, 4.4f, 1.0f);
+        look = car ? car->chassis->position : f3_v3(-20.0f, 2.0f, 6.0f);
+        track = 1;
+        break;
+    case 4: /* the rain over the paddle, the camera coming down as the bodies do */
+        eye = f3_lerp(f3_v3(6.5f, 7.0f, 9.0f), f3_v3(4.5f, 3.6f, 6.5f), between(u, 0, 7.5f));
+        look = f3_lerp(f3_v3(0.3f, 4.5f, 0.0f), f3_v3(0.3f, 0.8f, 0.0f), between(u, 0, 3.0f));
+        break;
+    case 5: /* the wrecking ball swings into the pyramid, seen from behind it */
+        eye = f3_lerp(f3_v3(-6.0f, 3.4f, -15.5f), f3_v3(-2.5f, 2.4f, -12.0f), between(u, 0, 5.0f));
+        look = f3_lerp(f3_v3(-3.8f, 3.4f, -6.5f), f3_v3(-1.0f, 1.8f, -6.5f), between(u, 2.0f, 5.0f));
+        break;
+    case 6: /* a heavy ball through the tower of planks */
+        eye = f3_lerp(f3_v3(13.0f, 1.6f, 2.0f), f3_v3(11.5f, 2.4f, -0.2f), between(u, 0, 7));
+        look = f3_v3(7.0f, 1.3f, -2.0f);
+        break;
+    case 7: /* along the bridge as bodies land on it */
+        eye = f3_lerp(f3_v3(-6.0f, 1.1f, 12.5f), f3_v3(5.5f, 1.9f, 12.5f), between(u, 0, 8));
+        look = f3_v3(f3_lerp(f3_v3(-1.5f, 0, 0), f3_v3(1.5f, 0, 0), between(u, 0, 8)).x, 0.8f, 8.5f);
+        break;
+    case 8: /* round the windmill, behind it */
+        eye = orbit(f3_v3(6.0f, 2.2f, -7.2f), 6.5f, 0.6f, 2.5f + 1.0f * u / 6.0f);
+        look = f3_v3(6.0f, 2.2f, -7.2f);
+        break;
+    default: /* rising over the scene as it falls asleep */
+        eye = f3_lerp(f3_v3(4.0f, 3.0f, 19.0f), f3_v3(0.0f, 21.0f, 25.0f), between(u, 0, 12));
+        look = f3_v3(0.0f, 0.0f, -2.0f);
+        break;
+    }
+    if (track && !cut) look = f3_lerp(tour.look, look, 1.0f - expf(-8.0f * dt));
+    tour.look = look;
+    camera_look_at(eye, look);
+}
+
+/* black bars, the caption of the moment typed in and out, and the fades at the start and the end */
+static void tour_overlay(float t)
+{
+    int bar = height / 10;
+    r3_fill_rect(&ctx, 0, 0, width, bar, 0, 255);
+    r3_fill_rect(&ctx, 0, height - bar, width, bar, 0, 255);
+
+    r3_ui_input none;
+    memset(&none, 0, sizeof none);
+    int scale = ui.scale;
+    r3_ui_begin(&ui, &none);
+    for (int i = 0; i < TOUR_CAPTIONS; i++) {
+        const tour_caption *c = &tour_captions[i];
+        if (t < c->begin || t >= c->end) continue;
+        float typed = 28.0f * f3_minf(t - c->begin, c->end - t); /* characters, in and back out */
+        int big = height / 110 > 1 ? height / 110 : 1, fine = height / 240 > 1 ? height / 240 : 1;
+        int x = width / 16, title_h = 8 * big, line_h = 8 * fine;
+        int y = height - bar - height / 20 - title_h - line_h - 3 * fine;
+        int n = (int)f3_minf(typed, (float)strlen(c->title));
+        ui.scale = big;
+        r3_ui_text(&ui, x, y, r3_rgb565(255, 255, 255), "%.*s", n, c->title);
+        n = (int)f3_minf(f3_maxf(typed - 4.0f, 0.0f), (float)strlen(c->subtitle));
+        ui.scale = fine;
+        r3_ui_text(&ui, x + fine, y + title_h + 3 * fine, r3_rgb565(215, 222, 235), "%.*s", n, c->subtitle);
+    }
+    r3_ui_end(&ui);
+    ui.scale = scale;
+
+    float black = f3_maxf(1.0f - between(t, 0.0f, 1.6f), between(t, TOUR_LENGTH - 2.2f, TOUR_LENGTH - 0.2f));
+    if (black > 0.0f) r3_fill_rect(&ctx, 0, 0, width, height, 0, (uint8_t)(255.0f * black));
+}
+
+/* ------------------------------------------------------------------------------------------------------------ */
 /* Win32                                                                                                        */
 /* ------------------------------------------------------------------------------------------------------------ */
 
@@ -907,6 +1137,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         case VK_BACK: ui_input.back = 1; break;
         }
         if (repeat) break;
+        if (tour.active && wp != VK_ESCAPE && wp != 'P' && wp != 'V' && wp != 'T') tour_stop(); /* yours now */
         switch (wp) {
         case VK_ESCAPE: running = 0; break;
         case VK_F1: settings.show_panel = !settings.show_panel; break;
@@ -917,6 +1148,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         case '4': rain(); break;
         case '5': pyramid_in_front(); break;
         case 'R': reset_world(); break;
+        case 'T': tour_start(); break;
         case 'P': settings.paused = !settings.paused; break;
         case 'C': settings.contacts = !settings.contacts; break;
         case 'J': settings.joints = !settings.joints; break;
@@ -948,6 +1180,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         }
         return 0;
     case WM_LBUTTONDOWN:
+        tour_stop();
         SetCapture(hwnd);
         mouse_down = 1;
         click_pending = 1;
@@ -959,6 +1192,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         held = NULL;
         return 0;
     case WM_RBUTTONDOWN:
+        tour_stop();
         looking = 1;
         SetCapture(hwnd);
         GetCursorPos(&look_last);
@@ -1080,6 +1314,7 @@ static void draw_ui(double render_ms, double fps)
         if (r3_ui_button(&ui, "Pyramid (5)")) pyramid_in_front();
         if (r3_ui_button(&ui, "Shoot ball (Space)")) shoot();
         if (r3_ui_button(&ui, "Reset (R)")) reset_world();
+        if (r3_ui_button(&ui, "Tour (T)")) tour_start();
         if (r3_ui_button(&ui, "Quit")) running = 0;
         panel_bottom[1] = ui.cursor_y + 4 * s;
         r3_ui_panel_end(&ui);
@@ -1180,9 +1415,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         settings.joints = 0;
         /* the car up the ramp at full throttle, caught in the air (readme_car.bmp) */
         reset_world();
-        key_held[VK_UP] = 1;
         for (int step = 0, airborne = 0; step <= 300 && car; step++) {
-            drive_car(FIXED_DT);
+            drive_car(1.0f, 0.0f, 0, FIXED_DT);
             f3_world_step(world, FIXED_DT);
             int flying = car->chassis->position.x < -8.0f;
             for (int i = 0; i < car->wheel_count; i++) flying &= !car->wheels[i].contact;
@@ -1196,7 +1430,34 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
                 break;
             }
         }
-        key_held[VK_UP] = 0;
+        return 0;
+    }
+
+    /* f3d_demo --frames [--fps N] [--small]: no window. Plays the tour and saves it frame by frame, N a second
+       (60 unless given), at 1280 x 720 (480 x 270 with --small), as frames\frame_<n>.bmp next to the exe: a video
+       made from them is smooth whatever the computer. About 1.8 MB a frame at 1280 x 720. */
+    if (strstr(command_line, "--frames")) {
+        char folder[MAX_PATH], path[MAX_PATH + 64];
+        GetModuleFileNameA(NULL, folder, MAX_PATH);
+        char *slash = strrchr(folder, '\\');
+        if (slash) *slash = '\0';
+        snprintf(path, sizeof path, "%s\\frames", folder);
+        CreateDirectoryA(path, NULL);
+        const char *f = strstr(command_line, "--fps");
+        int fps = f ? atoi(f + 5) : 60;
+        if (fps < 1 || fps > 60) fps = 60;
+        set_resolution(strstr(command_line, "--small") ? 0 : RESOLUTION_COUNT - 1);
+        tour_start();
+        int frames = (int)(TOUR_LENGTH * (float)fps);
+        for (int i = 0; i < frames; i++) {
+            float t = (float)i / (float)fps;
+            while ((float)tour.step * FIXED_DT < t - 0.5f * FIXED_DT) tour_step();
+            tour_camera(t, 1.0f / (float)fps);
+            render();
+            tour_overlay(t);
+            snprintf(path, sizeof path, "%s\\frames\\frame_%05d.bmp", folder, i);
+            save_bmp_565(path, color_buffer, width, height);
+        }
         return 0;
     }
 
@@ -1260,6 +1521,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     window = CreateWindowA("F3DDemo", "F3D - physics demo", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
                            r.bottom - r.top, NULL, NULL, instance, NULL);
     ShowWindow(window, show);
+    tour_start(); /* it plays until a key or the mouse takes over */
 
     double last = now_seconds(), fps_clock = last, render_ms = 0.0, fps = 0.0, accumulator = 0.0;
     int fps_frames = 0;
@@ -1278,18 +1540,35 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         float dt = (float)(now - last);
         if (dt > 0.1f) dt = 0.1f;
         last = now;
+        if (tour.active) {
+            /* the tour: its own steps, the camera between them */
+            if (!settings.paused) {
+                accumulator += dt;
+                int steps = 0;
+                while (accumulator >= FIXED_DT && steps < 4) {
+                    tour_step();
+                    accumulator -= FIXED_DT;
+                    steps++;
+                }
+                if (steps == 4) accumulator = 0.0;
+            }
+            float t = (float)tour.step * FIXED_DT + (float)accumulator;
+            tour_camera(t, dt);
+            if (t >= TOUR_LENGTH) tour_start(); /* and again */
+        } else {
         fly(dt);
         follow_car(dt);
         handle_click();
+        }
 
         /* fixed steps of 1/60 s, at most 4 a frame */
-        if (!settings.paused) {
+        if (!tour.active && !settings.paused) {
             accumulator += dt * settings.time_scale;
             int steps = 0;
             double begin = now_seconds();
             while (accumulator >= FIXED_DT && steps < 4) {
                 drag(FIXED_DT);
-                drive_car(FIXED_DT);
+                drive_car_by_keys(FIXED_DT);
                 f3_world_step(world, FIXED_DT);
                 accumulator -= FIXED_DT;
                 steps++;
@@ -1306,14 +1585,15 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
                     f3_world_destroy_body(world, b);
                 }
             }
-        } else {
+        } else if (!tour.active) {
             accumulator = 0.0;
         }
 
         double begin = now_seconds();
         render();
         render_ms = render_ms * 0.9 + (now_seconds() - begin) * 1000.0 * 0.1;
-        draw_ui(render_ms, fps);
+        if (tour.active) tour_overlay((float)tour.step * FIXED_DT + (float)accumulator);
+        else draw_ui(render_ms, fps);
 
         HDC dc = GetDC(window);
         present(dc);
@@ -1327,8 +1607,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
             fps_frames = 0;
             fps_clock = now;
             f3_world_stats st = f3_world_get_stats(world);
-            snprintf(title, sizeof title, "F3D - physics demo  |  %d bodies  |  %.0f fps  |  physics %.2f ms  |  draw %.1f ms",
-                     st.bodies, fps, physics_ms, render_ms);
+            if (tour.active)
+                snprintf(title, sizeof title, "F3D - physics demo  |  the tour: any key or the mouse takes over, T plays it again");
+            else
+                snprintf(title, sizeof title, "F3D - physics demo  |  %d bodies  |  %.0f fps  |  physics %.2f ms  |  draw %.1f ms",
+                         st.bodies, fps, physics_ms, render_ms);
             SetWindowTextA(window, title);
         }
     }
